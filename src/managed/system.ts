@@ -1,5 +1,12 @@
 import { spawn } from "node:child_process";
-import { mkdir, readFile, writeFile, rename, access } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  writeFile,
+  rename,
+  access,
+  open,
+} from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import net from "node:net";
@@ -84,35 +91,53 @@ export async function run(
     env?: NodeJS.ProcessEnv;
     input?: string | Buffer;
     timeout?: number;
+    /** Read stdin from this file instead of `input`. */
+    stdinFile?: string;
+    /** Stream stdout bytes to this new private file (created exclusively). */
+    stdoutFile?: string;
   } = {},
 ): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, {
-      cwd: options.cwd,
-      env: options.env ?? process.env,
-      stdio: ["pipe", "pipe", "pipe"],
+  const stdin = options.stdinFile ? await open(options.stdinFile, "r") : null;
+  const stdout = options.stdoutFile
+    ? await open(options.stdoutFile, "wx", 0o600)
+    : null;
+  try {
+    return await new Promise((resolve, reject) => {
+      const child = spawn(cmd, args, {
+        cwd: options.cwd,
+        env: options.env ?? process.env,
+        stdio: [stdin ? stdin.fd : "pipe", stdout ? stdout.fd : "pipe", "pipe"],
+      });
+      // Decode once at the end: per-chunk decoding splits multi-byte UTF-8.
+      const out: Buffer[] = [],
+        err: Buffer[] = [];
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(Error(`${cmd} timed out`));
+      }, options.timeout ?? 60000);
+      child.stdout?.on("data", (b: Buffer) => out.push(b));
+      child.stderr!.on("data", (b: Buffer) => err.push(b));
+      child.stdin?.on("error", () => {});
+      child.on("error", (e) => {
+        clearTimeout(timer);
+        reject(e);
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        code === 0
+          ? resolve(Buffer.concat(out).toString("utf8"))
+          : reject(
+              Error(
+                `${cmd} failed (${code}): ${Buffer.concat(err).toString("utf8").slice(-2000)}`,
+              ),
+            );
+      });
+      child.stdin?.end(options.input);
     });
-    let out = "",
-      err = "";
-    const timer = setTimeout(() => {
-      child.kill("SIGKILL");
-      reject(Error(`${cmd} timed out`));
-    }, options.timeout ?? 60000);
-    child.stdout.on("data", (b) => (out += b));
-    child.stderr.on("data", (b) => (err += b));
-    child.stdin.on("error", () => {});
-    child.on("error", (e) => {
-      clearTimeout(timer);
-      reject(e);
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      code === 0
-        ? resolve(out)
-        : reject(Error(`${cmd} failed (${code}): ${err.slice(-2000)}`));
-    });
-    child.stdin.end(options.input);
-  });
+  } finally {
+    await stdin?.close();
+    await stdout?.close();
+  }
 }
 export async function free(port: number): Promise<boolean> {
   const probe = (address: string): Promise<boolean> =>

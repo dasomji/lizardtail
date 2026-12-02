@@ -27,11 +27,17 @@ lizardtail down                       # retains data and URL reservations
 lizardtail finish --pr 123            # merged exact head, clean feature and main required
 ```
 
-`lizardtail db reset --instance main` rebuilds main from `database.seed`: it backs
-up main, ends shared read-only sessions, recreates the database empty, migrates and
-seeds, restarting main's preview if it was running. A failed reset leaves a
-`reset.json` marker that keeps features from connecting or forking until a reset
-succeeds. Forks are independent and unaffected.
+`lizardtail db reset --instance main` rebuilds main from `database.seed`. It stops
+main's preview, fences the `app` database (read-only login disabled, `CONNECT`
+revoked from `PUBLIC`, sessions terminated), writes a complete backup and proves it
+restores into a scratch database, then records `reset.json`. It drops and recreates
+the database, migrates and seeds as the superuser, lifts the fence and restarts
+main if it was running. If anything fails, `reset.json` stays: features neither
+connect nor fork, main's `up`, `db migrate` and `finish` refuse, and nothing is
+pruned. Rerunning `db reset` resumes from the journal (also after a crash between
+drop and create) and never backs up the empty or partial database; the pre-reset
+backup stays pinned. Forks are independent and unaffected. Superuser clients
+outside Lizardtail are not fenced.
 
 `db import` is only for an uninitialized PostgreSQL main. Verify the source is
 **development** before invoking it. It copies data without changing the remote
@@ -69,9 +75,15 @@ runs update actions/migrations and waits for supervised startup before deleting
 feature resources. It does not merge feature data rows into main or remove Git
 worktrees. Its journal is `finish.json` in the instance state directory. If main
 fails, feature resources remain. Review main in the browser before removing the
-feature worktree. An unforked shared feature has no database to remove. Main keeps
-the newest `database.keepBackups` automatic backups (default 10) and never prunes
-`import.sql`.
+feature worktree. An unforked shared feature has no database to remove. Backups
+are streamed to a private temporary file, checked for pg_dump's completion marker
+and renamed into place. They are kept indefinitely unless `database.keepBackups`
+is set; `import.sql` is never pruned. Lizardtail 0.2.0 and earlier decoded dump
+output chunk by chunk, so their `backup-*.sql` files, feature clones, and both
+`import.sql` and main's data from `db import --source-env-file` can contain U+FFFD
+where a multi-byte character crossed a 64 KiB pipe boundary. Treat those backups
+as suspect; `db import --source-dump-file` read its file directly and was not
+affected.
 
 SeaweedFS uses a separate bucket store per instance. Feature initialization copies
 main objects. Use the browser storage origin for presigning and the loopback

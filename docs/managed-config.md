@@ -87,23 +87,36 @@ Further PostgreSQL database options:
 {
   "features": "shared-readonly",
   "seed": ["pnpm", "db:seed:dev"],
-  "keepBackups": 10
+  "keepBackups": 20
 }
 ```
 
 - `features`: `"copy"` (default) gives every feature instance a private copy of
-  main on first start. `"shared-readonly"` (PostgreSQL 14+) instead points an
-  unforked feature's `DATABASE_URL` at main's database through the login role
-  `lizardtail_readonly`, which holds only `pg_read_all_data`. Writes, DDL and
-  `nextval` fail at the database even if a client turns the session's
-  `default_transaction_read_only` off. `lizardtail db fork` creates the private
-  copy (the same clone path as copy mode) and switches the instance to it.
-  Lizardtail refuses shared access if the role would hold any other membership
-  or an effective write/create privilege, for example through `PUBLIC` grants.
+  main on first start. `"shared-readonly"` instead points an unforked feature's
+  `DATABASE_URL` at main's `app` database through the login role
+  `lizardtail_readonly`. Main's registered manifest must opt in too. The role has
+  no role memberships, only `USAGE` on the app's schemas and `SELECT` on their
+  tables and sequences (plus default privileges for future ones). Main's
+  `pg_hba.conf` gets a marked block that lets it reach only `app`. To keep the
+  role from persisting anything, Lizardtail moves these default `PUBLIC`
+  privileges in main to the existing non-superuser roles (Lizardtail's own app
+  login is the superuser `postgres` and is unaffected): `TEMPORARY` on `app`,
+  `EXECUTE` on the large-object creators (`lo_create`, `lo_creat`,
+  `lo_from_bytea`, `lo_import`) and on `SECURITY DEFINER` routines. It then
+  checks every effective write path (table and column grants, sequences,
+  routines, large objects, foreign servers, `pg_authid`, the hba rules) and only
+  then enables `LOGIN`. Any failed check, including a later migration that
+  grants writes to `PUBLIC`, leaves the login disabled and ends its sessions.
+  Writes therefore fail at the database even if a client turns the session's
+  `default_transaction_read_only` off. Main's migrations suspend the login and
+  re-validate afterwards. The server only receives a SCRAM verifier, never the
+  password. `lizardtail db fork` creates the private copy (the same clone path
+  as copy mode) and switches the instance to it.
 - `seed`: command run after `migrate` by `lizardtail db reset --instance main`,
   with the managed environment against the empty, migrated main database.
-- `keepBackups`: automatic `backup-<ms>.sql`/`.sqlite` files to retain in main's
-  state directory (default 10). Older ones are deleted after each new backup;
+- `keepBackups`: opt-in retention for automatic `backup-<ms>.sql`/`.sqlite` files
+  in main's state directory. Without it every backup is kept. With it, older ones
+  are deleted after each new backup, except while a main reset is pending;
   `import.sql` and other files are never deleted automatically.
 
 Registered instances keep the manifest from their last `plan`/`up`; re-plan an

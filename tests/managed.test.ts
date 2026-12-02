@@ -336,31 +336,117 @@ test("backup retention keeps the newest automatic backups and never import.sql",
     await rm(dir, { recursive: true, force: true });
   }
 });
-test("read-only role SQL grants only pg_read_all_data and refuses leftover write privileges", async () => {
-  const { readonlySql } = await import("../src/managed/resources.js");
-  const sql = readonlySql("ab".repeat(24));
-  assert.deepEqual(
-    [...sql.matchAll(/^\s*GRANT .*$/gm)].map((m) => m[0].trim()),
-    ["GRANT pg_read_all_data TO lizardtail_readonly;"],
-  );
-  assert.match(
-    sql,
-    /NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS/,
-  );
-  assert.match(sql, /REVOKE CREATE ON SCHEMA public FROM PUBLIC/);
-  for (const privilege of ["INSERT", "UPDATE", "DELETE", "TRUNCATE"])
-    assert.match(
-      sql,
-      new RegExp(
-        `has_table_privilege\\('lizardtail_readonly', c.oid, '${privilege}'\\)`,
-      ),
+test("read-only setup sends only a SCRAM verifier, grants explicit reads and enables LOGIN last", async () => {
+  const { setupSql, scramVerifier, validateSql, SUSPEND_SQL, HBA_RULES } =
+    await import("../src/managed/readonly.js");
+  const password = "ab".repeat(24);
+  // The verifier for a fixed salt matches an independent SCRAM derivation.
+  const { createHash, createHmac, pbkdf2Sync } = await import("node:crypto");
+  const salt = Buffer.alloc(16, 7);
+  const salted = pbkdf2Sync(password, salt, 4096, 32, "sha256");
+  const stored = createHash("sha256")
+    .update(createHmac("sha256", salted).update("Client Key").digest())
+    .digest("base64");
+  const verifier = scramVerifier(password, salt);
+  assert.match(verifier, /^SCRAM-SHA-256\$4096:/);
+  assert.ok(verifier.includes(`$${stored}:`));
+  const sql = setupSql(verifier);
+  assert.ok(!sql.includes(password), "plaintext password must not be sent");
+  assert.doesNotMatch(sql, /GRANT pg_/);
+  assert.match(sql, /REVOKE %I FROM lizardtail_readonly/);
+  for (const grant of [
+    "GRANT USAGE ON SCHEMA %I TO lizardtail_readonly",
+    "GRANT SELECT ON ALL TABLES IN SCHEMA %I TO lizardtail_readonly",
+    "GRANT SELECT ON ALL SEQUENCES IN SCHEMA %I TO lizardtail_readonly",
+    "ALTER DEFAULT PRIVILEGES FOR ROLE postgres GRANT SELECT ON TABLES TO lizardtail_readonly",
+  ])
+    assert.ok(sql.includes(grant), grant);
+  assert.match(sql, /REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC/);
+  assert.match(sql, /lo_create\(oid\)/);
+  assert.match(sql, /p\.prosecdef/);
+  // Fail closed: LOGIN is the last statement of the validated transaction.
+  assert.deepEqual(sql.trim().split("\n").slice(-2), [
+    "ALTER ROLE lizardtail_readonly LOGIN;",
+    "COMMIT;",
+  ]);
+  assert.ok(sql.indexOf(validateSql) < sql.indexOf("LOGIN;\nCOMMIT"));
+  assert.match(SUSPEND_SQL, /ALTER ROLE lizardtail_readonly NOLOGIN/);
+  for (const check of [
+    "has_any_column_privilege(r, c.oid, 'UPDATE')",
+    "has_any_column_privilege(r, c.oid, 'INSERT')",
+    "lo_compat_privileges",
+    "pg_catalog.pg_authid",
+    "pg_hba_file_rules",
+    "has_server_privilege",
+  ])
+    assert.ok(validateSql.includes(check), check);
+  assert.deepEqual(HBA_RULES, [
+    "host app lizardtail_readonly all scram-sha-256",
+    "host all lizardtail_readonly all reject",
+    "local all lizardtail_readonly reject",
+  ]);
+  assert.throws(() => setupSql("x'; DROP ROLE postgres; --"), /Invalid/);
+});
+test("retention is opt-in and paused while a main reset is pending", async () => {
+  const { applyRetention } = await import("../src/managed/resources.js");
+  const { unlink } = await import("node:fs/promises");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "lt-retain-"));
+  try {
+    for (const f of ["backup-1.sql", "backup-2.sqlite", "backup-3.sql"])
+      await writeFile(path.join(dir, f), "x");
+    const plan = (keepBackups?: number) =>
+      ({
+        dir,
+        project: {
+          database: {
+            kind: "sqlite",
+            migrate: ["true"],
+            ...(keepBackups === undefined ? {} : { keepBackups }),
+          },
+        },
+      }) as any;
+    assert.deepEqual(await applyRetention(plan()), []);
+    await writeFile(path.join(dir, "reset.json"), "{}");
+    assert.deepEqual(await applyRetention(plan(1)), []);
+    await unlink(path.join(dir, "reset.json"));
+    assert.deepEqual(
+      new Set(await applyRetention(plan(1))),
+      new Set(["backup-1.sql", "backup-2.sqlite"]),
     );
-  assert.match(
-    sql,
-    /has_sequence_privilege\('lizardtail_readonly', c.oid, 'USAGE'\)/,
-  );
-  assert.match(sql, /requires PostgreSQL 14\+/);
-  assert.throws(() => readonlySql("x'; DROP ROLE postgres; --"), /Invalid/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+test("run() keeps multi-byte UTF-8 intact across pipe chunks and streams exact bytes to a private file", async () => {
+  const { stat } = await import("node:fs/promises");
+  const script =
+    "process.stdout.write(Buffer.concat([Buffer.alloc(65535, 97), Buffer.from('€😀é'.repeat(30000))]))";
+  const expected = "a".repeat(65535) + "€😀é".repeat(30000);
+  const out = await run(process.execPath, ["-e", script]);
+  assert.equal(out.match(/�/g), null);
+  assert.equal(out, expected);
+  const dir = await mkdtemp(path.join(os.tmpdir(), "lt-run-"));
+  try {
+    const file = path.join(dir, "out.sql");
+    assert.equal(
+      await run(process.execPath, ["-e", script], { stdoutFile: file }),
+      "",
+    );
+    assert.equal((await readFile(file)).toString("utf8"), expected);
+    assert.equal((await stat(file)).mode & 0o777, 0o600);
+    await assert.rejects(
+      run(process.execPath, ["-e", "1"], { stdoutFile: file }),
+      /EEXIST/,
+    );
+    const echoed = await run(
+      process.execPath,
+      ["-e", "process.stdin.pipe(process.stdout)"],
+      { stdinFile: file },
+    );
+    assert.equal(echoed, expected);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 test("shared read-only features refuse migrate until forked and report shared/forked state without secrets", async () => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "lt-shared-"));
@@ -458,6 +544,31 @@ test("shared read-only features refuse migrate until forked and report shared/fo
     await assert.rejects(
       lt("db", "fork", "--instance", "copy-feature"),
       /requires database.features "shared-readonly"/,
+    );
+    // Main re-planned without opting in: a shared feature must not touch it.
+    await lt("plan", "--instance", "main");
+    await writeFile(
+      path.join(temp, "lizardtail.project.json"),
+      JSON.stringify(manifest),
+    );
+    await lt("plan", "--instance", "late-feature");
+    await assert.rejects(
+      lt("exec", "--instance", "late-feature", "--", "true"),
+      /registered manifest does not set database.features "shared-readonly"/,
+    );
+    // A finished feature never provisions a private copy again.
+    await writeFile(
+      path.join(featurePlan.dir, "finish.json"),
+      JSON.stringify({ stage: "cleaned" }),
+    );
+    await rm(path.join(featurePlan.dir, "database.ready"));
+    await assert.rejects(
+      lt("db", "fork", "--instance", "feature"),
+      /Instance was finished/,
+    );
+    await assert.rejects(
+      lt("exec", "--instance", "feature", "--", "true"),
+      /Instance was finished/,
     );
   } finally {
     if (oldState === undefined) delete process.env.LIZARDTAIL_STATE_DIR;

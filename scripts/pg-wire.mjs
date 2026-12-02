@@ -5,6 +5,7 @@
 import net from "node:net";
 import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { existsSync, readFileSync } from "node:fs";
 
 const int32 = (n) => {
   const b = Buffer.alloc(4);
@@ -169,10 +170,19 @@ export function query(url, sql, { timeoutMs = 30000 } = {}) {
   });
 }
 
-// CLI: node pg-wire.mjs "SQL" — connects with the managed DATABASE_URL.
+// CLI: node pg-wire.mjs "SQL" | --file FILE [--unless EXISTING_PATH]
+// Connects with the managed DATABASE_URL. `--unless` fails while that path
+// exists (used to simulate a failing seed).
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try {
-    const rows = await query(process.env.DATABASE_URL, process.argv[2]);
+    const args = process.argv.slice(2);
+    const unless = args.indexOf("--unless");
+    if (unless >= 0) {
+      if (existsSync(args[unless + 1])) throw Error("simulated failure");
+      args.splice(unless, 2);
+    }
+    const sql = args[0] === "--file" ? readFileSync(args[1], "utf8") : args[0];
+    const rows = await query(process.env.DATABASE_URL, sql);
     for (const row of rows) console.log(row.join("|"));
   } catch (error) {
     console.error(error.message);

@@ -39,6 +39,11 @@ import {
   backupDatabase,
   recreateDatabase,
   ensureReadonly,
+  suspendReadonly,
+  fenceDatabase,
+  unfenceDatabase,
+  applyRetention,
+  assertNotFinished,
   sharedReadonly,
   RESET_FILE,
 } from "./resources.js";
@@ -238,6 +243,7 @@ export async function up(p: Plan) {
   );
   if (finished.stage === "cleaned")
     throw Error("Instance was finished; create a new --instance for new work");
+  if (await exists(path.join(p.dir, RESET_FILE))) throw Error(resetPending);
   if (await alive(p.unit)) {
     const rt = await json<Runtime>(path.join(p.dir, "runtime.json"));
     if (rt.status === "ready") return;
@@ -269,8 +275,7 @@ export async function up(p: Plan) {
         !(await exists(path.join(p.dir, "database.ready")))
       )
         throw Error("Main requires db import before starting");
-      await action(p, p.project.database.migrate, p.project.database.cwd);
-      await markDatabase(p);
+      await migrate(p);
     }
     await startStorage(p);
     const file = path.join(p.dir, "plan.json");
@@ -356,6 +361,7 @@ async function finish(p: Plan, pr: string) {
       x.instance === "main",
   );
   if (!main) throw Error("Register main first");
+  if (await exists(path.join(main.dir, RESET_FILE))) throw Error(resetPending);
   const mainBranch = (
     await run("git", ["branch", "--show-current"], { cwd: main.root })
   ).trim();
@@ -388,6 +394,8 @@ async function finish(p: Plan, pr: string) {
   await run("git", ["merge", "--ff-only", target], { cwd: main.root });
   const updated = await plan(main.root, "main");
   await startDatabase(updated);
+  // Update commands may change main; shared readers rejoin after up() re-validates.
+  if (sharedReadonly(updated)) await suspendReadonly(updated);
   await backupDatabase(updated);
   for (const c of updated.project.update ?? []) await action(updated, c);
   await up(updated);
@@ -414,6 +422,7 @@ export async function fork(p: Plan) {
       "Main is always writable; db fork applies to feature instances",
     );
   if (!p.project.database) throw Error("No database");
+  await assertNotFinished(p);
   if (!sharedReadonly(p))
     throw Error(
       'db fork requires database.features "shared-readonly"; copy-mode features already get a private copy',
@@ -430,7 +439,30 @@ export async function fork(p: Plan) {
   );
   if (running) await up(p);
 }
-/** Back up main, recreate its database empty, migrate, then run database.seed. */
+const resetPending =
+  "Main's last db reset did not complete; rerun lizardtail db reset --instance main to resume it (its pre-reset backup is kept)";
+/** Re-enable shared readers after main changed; a failed check keeps them disabled. */
+async function revalidate(main: Plan) {
+  try {
+    await ensureReadonly(main);
+  } catch (e) {
+    console.error(`Shared read-only access stays disabled: ${String(e)}`);
+  }
+}
+/** Run an instance's migrations; on a shared main, readers are suspended meanwhile. */
+async function migrate(p: Plan) {
+  const db = p.project.database!;
+  const shared = p.instance === "main" && sharedReadonly(p);
+  if (shared) await suspendReadonly(p);
+  await action(p, db.migrate, db.cwd);
+  await markDatabase(p);
+  if (shared) await revalidate(p);
+}
+/**
+ * Back up main, recreate its database empty, migrate, then run database.seed.
+ * The reset journal pins the pre-reset backup: a retry resumes after it instead
+ * of backing up the empty or partial database, and nothing is pruned meanwhile.
+ */
 export async function reset(p: Plan) {
   if (p.instance !== "main")
     throw Error(
@@ -442,29 +474,44 @@ export async function reset(p: Plan) {
     throw Error(
       "db reset requires a database.seed command (after editing the manifest, run lizardtail plan --instance main)",
     );
+  const journal = path.join(p.dir, RESET_FILE);
+  const pending = await json<{ backup?: string } | null>(journal, null);
+  if (pending?.backup && !(await exists(pending.backup)))
+    throw Error(
+      `Pre-reset backup ${pending.backup} is missing; restore main deliberately before resetting`,
+    );
   const running = await alive(p.unit);
   if (running) await down(p);
   await startDatabase(p);
-  const backup =
-    db.kind === "sqlite" && !(await exists(path.join(p.dir, "database.sqlite")))
-      ? undefined
-      : await backupDatabase(p);
-  if (backup) console.error(`Backed up main to ${backup}`);
-  // Until this marker is removed, features neither connect read-only nor fork.
-  const marker = path.join(p.dir, RESET_FILE);
-  await atomic(marker, { at: new Date().toISOString(), backup });
+  if (db.kind === "postgres") await fenceDatabase(p);
+  let backup = pending?.backup;
+  if (pending)
+    console.error(
+      `Resuming the interrupted reset; pre-reset backup ${backup ?? "(none)"} stays pinned`,
+    );
+  else {
+    backup =
+      db.kind === "sqlite" &&
+      !(await exists(path.join(p.dir, "database.sqlite")))
+        ? undefined
+        : await backupDatabase(p, { verify: true, retention: false });
+    await atomic(journal, { at: new Date().toISOString(), backup });
+    if (backup) console.error(`Backed up main to ${backup}`);
+  }
   try {
     await recreateDatabase(p);
     await action(p, db.migrate, db.cwd);
     await action(p, db.seed, db.cwd);
   } catch (e) {
     throw Error(
-      `Main reset failed after backup ${backup ?? "(none)"}; shared features stay disconnected until a reset succeeds. ${String(e)}`,
+      `Main reset failed; pre-reset backup ${backup ?? "(none)"} is kept. Fix the cause and rerun lizardtail db reset --instance main to resume. ${String(e)}`,
     );
   }
   await markDatabase(p);
-  await rm(marker);
-  if (sharedReadonly(p)) await ensureReadonly(p);
+  await unfenceDatabase(p);
+  await rm(journal);
+  await applyRetention(p);
+  if (sharedReadonly(p)) await revalidate(p);
   if (running) await up(p);
 }
 export async function managed(argv: string[]): Promise<boolean> {
@@ -627,8 +674,8 @@ export async function managed(argv: string[]): Promise<boolean> {
         !(await exists(path.join(p.dir, "database.ready")))
       )
         throw Error("Import main before migrating");
-      await action(p, p.project.database.migrate, p.project.database.cwd);
-      await markDatabase(p);
+      if (await exists(path.join(p.dir, RESET_FILE))) throw Error(resetPending);
+      await migrate(p);
     } else
       throw Error(
         "Use db import --source-env-file FILE, db migrate, db fork or db reset --instance main",

@@ -1,6 +1,14 @@
 import { randomBytes } from "node:crypto";
 import { Readable } from "node:stream";
-import { writeFile, readFile, rm, readdir } from "node:fs/promises";
+import {
+  writeFile,
+  readFile,
+  rm,
+  readdir,
+  rename,
+  open,
+  copyFile,
+} from "node:fs/promises";
 import path from "node:path";
 import { parseEnv } from "node:util";
 import {
@@ -9,10 +17,25 @@ import {
   ListObjectsV2Command,
 } from "@aws-sdk/client-s3";
 import { run, json, atomic, exists, registry, type Plan } from "./system.js";
-export const docker = (p: Plan, args: string[], input?: string) =>
+import {
+  READONLY_ROLE,
+  scramVerifier,
+  setupSql,
+  SUSPEND_SQL,
+  TERMINATE_SQL,
+  HBA_SCRIPT,
+} from "./readonly.js";
+export { READONLY_ROLE } from "./readonly.js";
+export const docker = (
+  p: Plan,
+  args: string[],
+  input?: string,
+  files: { stdinFile?: string; stdoutFile?: string } = {},
+) =>
   run("docker", ["--context", p.host.dockerContext, ...args], {
     input,
-    timeout: 300000,
+    timeout: 1800000,
+    ...files,
   });
 const name = (p: Plan, kind: string) => `lizardtail-${p.id}-${kind}`;
 export async function rootless(p: Plan) {
@@ -170,10 +193,15 @@ async function mainPlan(p: Plan) {
  */
 export async function startDatabase(p: Plan, options: { fork?: boolean } = {}) {
   if (!p.project.database) return;
+  await assertNotFinished(p);
   const db = p.project.database;
   const readyFile = path.join(p.dir, "database.ready");
   if (!options.fork && (await databaseState(p)) === "shared-readonly") {
     const main = await mainPlan(p);
+    if (!sharedReadonly(main))
+      throw Error(
+        'Main\'s registered manifest does not set database.features "shared-readonly"; opt main in and run lizardtail plan --instance main first',
+      );
     await assertMainReady(main);
     await startDatabase(main);
     await ensureReadonly(main);
@@ -230,8 +258,13 @@ export async function startDatabase(p: Plan, options: { fork?: boolean } = {}) {
     const main = await mainPlan(p);
     await assertMainReady(main);
     await startDatabase(main);
-    const dump = await dumpDatabase(main);
-    await restore(p, dump);
+    const clone = path.join(p.dir, `clone-${Date.now()}.sql`);
+    await dumpToFile(main, clone);
+    try {
+      await restoreFile(p, clone);
+    } finally {
+      await rm(clone, { force: true });
+    }
     await atomic(readyFile, { at: new Date().toISOString(), source: main.id });
   }
 }
@@ -244,8 +277,44 @@ async function assertMainReady(main: Plan) {
       "Main's last db reset did not complete; rerun lizardtail db reset --instance main or restore its backup",
     );
 }
-export async function dumpDatabase(p: Plan) {
-  return docker(p, [
+/** Finished features never get resources again; use a new instance for new work. */
+export async function assertNotFinished(p: Plan) {
+  if (p.instance === "main") return;
+  const finished = await json<{ stage?: string }>(
+    path.join(p.dir, "finish.json"),
+    {},
+  );
+  if (finished.stage === "cleaned")
+    throw Error("Instance was finished; create a new --instance for new work");
+}
+const DUMP_COMPLETE = "-- PostgreSQL database dump complete";
+/** Fail unless `file` is a non-empty plain pg_dump that reached its end marker. */
+export async function assertCompleteDump(file: string) {
+  const fh = await open(file, "r");
+  try {
+    const { size } = await fh.stat();
+    if (!size) throw Error(`Empty dump: ${file}`);
+    const head = Buffer.alloc(Math.min(size, 4096));
+    await fh.read(head, 0, head.length, 0);
+    const tail = Buffer.alloc(Math.min(size, 4096));
+    await fh.read(tail, 0, tail.length, size - tail.length);
+    if (
+      !head.toString("utf8").includes("PostgreSQL database dump") ||
+      !tail.toString("utf8").includes(DUMP_COMPLETE)
+    )
+      throw Error(`Incomplete or non-pg_dump file: ${file}`);
+  } finally {
+    await fh.close();
+  }
+}
+/**
+ * Stream pg_dump bytes to a private, uniquely named temporary file, check it is
+ * complete, then publish it atomically at `file`.
+ */
+export async function dumpToFile(
+  p: Plan,
+  file: string,
+  command = [
     "exec",
     name(p, "db"),
     "pg_dump",
@@ -255,9 +324,21 @@ export async function dumpDatabase(p: Plan) {
     "app",
     "--no-owner",
     "--no-acl",
-  ]);
+  ],
+) {
+  const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    await docker(p, command, undefined, { stdoutFile: tmp });
+    await assertCompleteDump(tmp);
+    await rename(tmp, file);
+  } catch (e) {
+    await rm(tmp, { force: true });
+    throw e;
+  }
+  return file;
 }
-export async function restore(p: Plan, dump: string) {
+/** Replace `database` in the instance's container with the contents of a dump file. */
+export async function restoreFile(p: Plan, file: string, database = "app") {
   await docker(p, [
     "exec",
     name(p, "db"),
@@ -265,9 +346,16 @@ export async function restore(p: Plan, dump: string) {
     "-U",
     "postgres",
     "--if-exists",
-    "app",
+    database,
   ]);
-  await docker(p, ["exec", name(p, "db"), "createdb", "-U", "postgres", "app"]);
+  await docker(p, [
+    "exec",
+    name(p, "db"),
+    "createdb",
+    "-U",
+    "postgres",
+    database,
+  ]);
   await docker(
     p,
     [
@@ -276,15 +364,33 @@ export async function restore(p: Plan, dump: string) {
       name(p, "db"),
       "psql",
       "-X",
+      "-q",
       "-v",
       "ON_ERROR_STOP=1",
       "-U",
       "postgres",
       "-d",
-      "app",
+      database,
     ],
-    dump,
+    undefined,
+    { stdinFile: file },
   );
+}
+/** Prove a dump restores cleanly into a scratch database before relying on it. */
+export async function verifyRestorable(p: Plan, file: string) {
+  try {
+    await restoreFile(p, file, "lizardtail_verify");
+  } finally {
+    await docker(p, [
+      "exec",
+      name(p, "db"),
+      "dropdb",
+      "-U",
+      "postgres",
+      "--if-exists",
+      "lizardtail_verify",
+    ]);
+  }
 }
 export async function markDatabase(p: Plan) {
   if (p.project.database)
@@ -334,7 +440,7 @@ export async function importDatabase(p: Plan, file: string, key: string) {
     { mode: 0o600 },
   );
   try {
-    const dump = await docker(p, [
+    const dump = await dumpToFile(p, path.join(p.dir, "import.sql"), [
       "exec",
       "--env-file",
       remoteFile,
@@ -343,8 +449,7 @@ export async function importDatabase(p: Plan, file: string, key: string) {
       "--no-owner",
       "--no-acl",
     ]);
-    await writeFile(path.join(p.dir, "import.sql"), dump, { mode: 0o600 });
-    await restore(p, dump);
+    await restoreFile(p, dump);
     await markDatabase(p);
   } finally {
     await rm(remoteFile, { force: true });
@@ -356,15 +461,16 @@ export async function importDump(p: Plan, file: string) {
     throw Error("Dump import requires PostgreSQL main");
   if (await exists(path.join(p.dir, "database.ready")))
     throw Error("Main already initialized; refusing replacement");
-  const dump = await readFile(file, "utf8");
-  if (!dump.includes("PostgreSQL database dump"))
-    throw Error("Expected a plain SQL pg_dump file");
+  await assertCompleteDump(file).catch(() => {
+    throw Error("Expected a complete plain SQL pg_dump file");
+  });
   await startDatabase(p);
-  await writeFile(path.join(p.dir, "import.sql"), dump, { mode: 0o600 });
-  await restore(p, dump);
+  const copy = path.join(p.dir, "import.sql");
+  await copyFile(file, copy + ".tmp");
+  await rename(copy + ".tmp", copy);
+  await restoreFile(p, copy);
   await markDatabase(p);
 }
-export const READONLY_ROLE = "lizardtail_readonly";
 const READONLY_FILE = "readonly.json";
 export type DatabaseState = "main" | "copy" | "shared-readonly" | "forked";
 export const sharedReadonly = (p: Plan) =>
@@ -403,81 +509,65 @@ export async function psql(p: Plan, sql: string, database = "app") {
   );
 }
 /**
- * Idempotent SQL for main's read-only login. Privileges come only from
- * pg_read_all_data (SELECT on tables/views/sequences, USAGE on schemas); the
- * session default is defence in depth because a client can SET it off. The
- * checks refuse shared access if any effective write privilege remains.
+ * Create or re-validate main's read-only login and enable it only if every
+ * check passes. The password stays in main's private state; the server only
+ * receives a SCRAM verifier. On failure the login stays disabled and existing
+ * read-only sessions are terminated.
  */
-export function readonlySql(password: string) {
-  if (!/^[a-f0-9]{32,}$/.test(password))
-    throw Error("Invalid generated read-only password");
-  const role = READONLY_ROLE;
-  return `DO $$ BEGIN
-  IF current_setting('server_version_num')::int < 140000 THEN
-    RAISE EXCEPTION 'database.features "shared-readonly" requires PostgreSQL 14+ (pg_read_all_data)';
-  END IF;
-  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '${role}') THEN
-    CREATE ROLE ${role};
-  END IF;
-  IF EXISTS (SELECT FROM pg_namespace WHERE nspname = 'public') THEN
-    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
-  END IF;
-END $$;
-ALTER ROLE ${role} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT PASSWORD '${password}';
-ALTER ROLE ${role} SET default_transaction_read_only = on;
-GRANT pg_read_all_data TO ${role};
-DO $$ BEGIN
-  IF EXISTS (SELECT FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
-             JOIN pg_roles r ON r.oid = m.member
-             WHERE r.rolname = '${role}' AND g.rolname <> 'pg_read_all_data') THEN
-    RAISE EXCEPTION '${role} has unexpected role memberships; refusing shared access';
-  END IF;
-  IF has_database_privilege('${role}', current_database(), 'CREATE')
-     OR EXISTS (SELECT FROM pg_namespace WHERE has_schema_privilege('${role}', oid, 'CREATE')) THEN
-    RAISE EXCEPTION '${role} can create objects; refusing shared access';
-  END IF;
-  IF EXISTS (SELECT FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-             WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
-               AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-               AND (has_table_privilege('${role}', c.oid, 'INSERT')
-                 OR has_table_privilege('${role}', c.oid, 'UPDATE')
-                 OR has_table_privilege('${role}', c.oid, 'DELETE')
-                 OR has_table_privilege('${role}', c.oid, 'TRUNCATE'))) THEN
-    RAISE EXCEPTION '${role} has write privileges on a table (check PUBLIC grants); refusing shared access';
-  END IF;
-  IF EXISTS (SELECT FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-             WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
-               AND c.relkind = 'S'
-               AND (has_sequence_privilege('${role}', c.oid, 'UPDATE')
-                 OR has_sequence_privilege('${role}', c.oid, 'USAGE'))) THEN
-    RAISE EXCEPTION '${role} can advance a sequence (check PUBLIC grants); refusing shared access';
-  END IF;
-END $$;
-`;
-}
-/** Create or verify main's read-only login; the password stays in main's private state. */
 export async function ensureReadonly(main: Plan) {
-  const file = path.join(main.dir, READONLY_FILE);
-  if (!(await exists(file)))
-    await atomic(file, { password: randomBytes(24).toString("hex") });
-  const { password } = await json<{ password: string }>(file);
-  await psql(main, readonlySql(password));
+  if (main.instance !== "main" || !sharedReadonly(main))
+    throw Error(
+      'Shared read-only access requires main\'s manifest to set database.features "shared-readonly"',
+    );
+  await psql(main, SUSPEND_SQL, "postgres");
+  try {
+    const hba = (await psql(main, "SHOW hba_file", "postgres")).trim();
+    await docker(main, [
+      "exec",
+      "-u",
+      "postgres",
+      name(main, "db"),
+      "sh",
+      "-c",
+      HBA_SCRIPT,
+      "sh",
+      hba,
+    ]);
+    await psql(main, "SELECT pg_reload_conf()", "postgres");
+    const file = path.join(main.dir, READONLY_FILE);
+    if (!(await exists(file)))
+      await atomic(file, { password: randomBytes(24).toString("hex") });
+    const { password } = await json<{ password: string }>(file);
+    await psql(main, setupSql(scramVerifier(password)));
+  } catch (e) {
+    await psql(main, TERMINATE_SQL, "postgres").catch(() => {});
+    throw e;
+  }
 }
-/** Block new read-only logins and end existing ones (used before replacing main). */
-export async function terminateReadonly(main: Plan) {
+/** Block new read-only logins and end existing ones (before main changes underneath them). */
+export async function suspendReadonly(main: Plan) {
+  await psql(main, SUSPEND_SQL + TERMINATE_SQL, "postgres");
+}
+/**
+ * Fence main's app database: no read-only logins, no non-superuser CONNECT,
+ * and no remaining sessions. Lizardtail's superuser (migrate/seed/dump) and the
+ * operation lock pass the fence; main's own app is stopped by the caller.
+ */
+export async function fenceDatabase(main: Plan) {
   await psql(
     main,
-    `DO $$ BEGIN
-  IF EXISTS (SELECT FROM pg_roles WHERE rolname = '${READONLY_ROLE}') THEN
-    ALTER ROLE ${READONLY_ROLE} NOLOGIN;
+    `${SUSPEND_SQL}DO $$ BEGIN
+  IF EXISTS (SELECT FROM pg_database WHERE datname = 'app') THEN
+    REVOKE CONNECT ON DATABASE app FROM PUBLIC;
   END IF;
 END $$;
-SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename = '${READONLY_ROLE}';
+SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
+  WHERE (datname = 'app' OR usename = '${READONLY_ROLE}') AND pid <> pg_backend_pid();
 `,
     "postgres",
   );
 }
-/** Replace main's database with an empty one; callers stop main's apps first. */
+/** Replace main's database with an empty one, keeping the fence; callers stop main's apps first. */
 export async function recreateDatabase(p: Plan) {
   const db = p.project.database;
   if (!db) throw Error("No database");
@@ -485,15 +575,25 @@ export async function recreateDatabase(p: Plan) {
     await writeFile(path.join(p.dir, "database.sqlite"), "", { mode: 0o600 });
     return;
   }
-  await terminateReadonly(p);
+  await fenceDatabase(p);
+  const force =
+    Number((await psql(p, "SHOW server_version_num", "postgres")).trim()) >=
+    130000
+      ? " WITH (FORCE)"
+      : "";
   await psql(
     p,
-    `SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = 'app' AND pid <> pg_backend_pid();
-DROP DATABASE IF EXISTS app;
+    `DROP DATABASE IF EXISTS app${force};
 CREATE DATABASE app;
+REVOKE CONNECT ON DATABASE app FROM PUBLIC;
 `,
     "postgres",
   );
+}
+/** Lift the reset fence once main is complete again. */
+export async function unfenceDatabase(p: Plan) {
+  if (p.project.database?.kind === "postgres")
+    await psql(p, "GRANT CONNECT ON DATABASE app TO PUBLIC;", "postgres");
 }
 export const BACKUP = /^backup-(\d+)\.(sql|sqlite)$/;
 /** Keep the newest `keep` automatic backups; never touches import.sql or other files. */
@@ -506,25 +606,40 @@ export async function pruneBackups(dir: string, keep: number) {
   for (const f of removed) await rm(path.join(dir, f));
   return removed;
 }
-export const DEFAULT_KEEP_BACKUPS = 10;
-/** Write a private backup of main's database, then apply retention. */
-export async function backupDatabase(p: Plan) {
+/**
+ * Retention is opt-in: without `database.keepBackups` nothing is pruned. While
+ * a main reset is pending, nothing is pruned either, so its pre-reset backup
+ * stays pinned.
+ */
+export async function applyRetention(p: Plan) {
+  const keep = p.project.database?.keepBackups;
+  if (keep === undefined || (await exists(path.join(p.dir, RESET_FILE))))
+    return [];
+  return pruneBackups(p.dir, keep);
+}
+/** Write a private, complete backup of main's database, then apply retention. */
+export async function backupDatabase(
+  p: Plan,
+  options: { verify?: boolean; retention?: boolean } = {},
+) {
   const db = p.project.database;
   if (!db) return undefined;
   let file: string;
   if (db.kind === "postgres") {
-    file = path.join(p.dir, `backup-${Date.now()}.sql`);
-    await writeFile(file, await dumpDatabase(p), { mode: 0o600 });
+    file = await dumpToFile(p, path.join(p.dir, `backup-${Date.now()}.sql`));
+    if (options.verify) await verifyRestorable(p, file);
   } else {
     file = path.join(p.dir, `backup-${Date.now()}.sqlite`);
+    const tmp = `${file}.${process.pid}.tmp`;
     await run("python3", [
       "-c",
-      "import sqlite3,sys; s=sqlite3.connect(sys.argv[1]);d=sqlite3.connect(sys.argv[2]);s.backup(d);d.close();s.close()",
+      "import sqlite3,sys; s=sqlite3.connect(sys.argv[1]);d=sqlite3.connect(sys.argv[2]);s.backup(d);d.execute('PRAGMA integrity_check');d.close();s.close()",
       path.join(p.dir, "database.sqlite"),
-      file,
+      tmp,
     ]);
+    await rename(tmp, file);
   }
-  await pruneBackups(p.dir, db.keepBackups ?? DEFAULT_KEEP_BACKUPS);
+  if (options.retention !== false) await applyRetention(p);
   return file;
 }
 export async function storageClient(p: Plan) {
@@ -539,6 +654,7 @@ export async function storageClient(p: Plan) {
 }
 export async function startStorage(p: Plan) {
   if (!p.project.storage) return;
+  await assertNotFinished(p);
   await rootless(p);
   const c = await credentials(p);
   await provision(

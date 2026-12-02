@@ -1,11 +1,21 @@
 #!/usr/bin/env node
-// Disposable shared read-only PostgreSQL journey: read-only-by-privilege access
-// to main, explicit fork, main reset+seed with backup retention, and finishing
-// an unforked feature. Destroys only its labeled resources and temp state.
+// Disposable shared read-only PostgreSQL journey: privilege-enforced read-only
+// access to main (including routines, large objects, temporary objects, column
+// grants, catalogs and other databases), explicit fork, journaled main reset
+// with seed, failure recovery and pinned backups, opt-in retention, non-ASCII
+// dumps verified by restore, and finishing unforked and forked features.
+// Destroys only its labeled resources and temp state.
 import { smokeCleanup } from "./smoke-cleanup.mjs";
 import { query } from "./pg-wire.mjs";
-import { mkdtemp, writeFile, readFile, readdir, rm } from "node:fs/promises";
-import { execFileSync, spawn } from "node:child_process";
+import {
+  mkdtemp,
+  writeFile,
+  appendFile,
+  readFile,
+  readdir,
+  rm,
+} from "node:fs/promises";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
@@ -16,7 +26,9 @@ const root = await mkdtemp(path.join(os.tmpdir(), "lt-shared-"));
 process.env.LIZARDTAIL_STATE_DIR = path.join(root, "s");
 process.env.LIZARDTAIL_HOST_CONFIG = path.join(root, "host.json");
 const { plan, down } = await import("../dist/managed/cli.js");
-const { stopResources, values } = await import("../dist/managed/resources.js");
+const { stopResources, values, docker } =
+  await import("../dist/managed/resources.js");
+// Same pinned image as smoke-resources.mjs (verify:app preflights it there).
 const image =
   "postgres:17-bookworm@sha256:051f7b7b3abdd564d5d1bd1e8c4b9c1b6e77087d1dd22020ede611c096a272e0";
 const main = path.join(root, "main");
@@ -25,6 +37,8 @@ const reader = path.join(root, "reader");
 const merger = path.join(root, "merger");
 const bin = path.join(root, "bin");
 const metadata = path.join(root, "pr.json");
+const migrations = path.join(root, "migrate.sql");
+const failSeed = path.join(root, "fail-seed");
 const wire = path.join(repo, "scripts/pg-wire.mjs");
 const env = {
   ...process.env,
@@ -42,8 +56,8 @@ const lt = (cwd, instance, ...args) =>
     );
     let stdout = "",
       stderr = "";
-    child.stdout.on("data", (b) => (stdout += b));
-    child.stderr.on("data", (b) => (stderr += b));
+    child.stdout.setEncoding("utf8").on("data", (b) => (stdout += b));
+    child.stderr.setEncoding("utf8").on("data", (b) => (stderr += b));
     child.on("error", reject);
     child.on("close", (code) => resolve({ code, stdout, stderr }));
   });
@@ -52,15 +66,71 @@ const ok = async (cwd, instance, ...args) => {
   assert.equal(r.code, 0, `${args.join(" ")}: ${r.stderr}${r.stdout}`);
   return r;
 };
+const fails = async (pattern, cwd, instance, ...args) => {
+  const r = await lt(cwd, instance, ...args);
+  assert.notEqual(r.code, 0, `${args.join(" ")} should fail: ${r.stdout}`);
+  assert.match(r.stderr, pattern);
+  return r;
+};
 const planOf = async (cwd, instance) => plan(cwd, instance);
 const url = async (cwd, instance) =>
   (await values(await planOf(cwd, instance)))["database.url"];
+const withDb = (u, database) => {
+  const x = new URL(u);
+  x.pathname = "/" + database;
+  return x.href;
+};
 const rows = async (u, sql) => (await query(u, sql)).map((r) => r.join("|"));
 const denied = async (u, sql, code = "42501") =>
   assert.rejects(query(u, sql), (e) => {
-    assert.equal(e.code, code, `${sql}: ${e.message}`);
+    assert.equal(e.code, code, `${JSON.stringify(sql)}: ${e.message}`);
     return true;
   });
+const values_ = "SELECT DISTINCT value FROM sample ORDER BY 1";
+const checksum = async (u) =>
+  (
+    await rows(
+      u,
+      "SELECT md5(string_agg(value || '|' || coalesce(note, ''), ',' ORDER BY id)) FROM sample",
+    )
+  )[0];
+const backupsIn = async (dir) =>
+  (await readdir(dir))
+    .filter((f) => /^backup-\d+\.sql$/.test(f))
+    .sort((a, b) => Number(a.match(/\d+/)[0]) - Number(b.match(/\d+/)[0]));
+const container = (p) => `lizardtail-${p.id}-db`;
+// Restore a dump file into a scratch database and return its checksum.
+const restoredChecksum = async (mainPlan, superUrl, file) => {
+  await query(withDb(superUrl, "postgres"), [
+    "DROP DATABASE IF EXISTS smoke_restore",
+    "CREATE DATABASE smoke_restore",
+  ]);
+  await docker(
+    mainPlan,
+    [
+      "exec",
+      "-i",
+      container(mainPlan),
+      "psql",
+      "-X",
+      "-q",
+      "-v",
+      "ON_ERROR_STOP=1",
+      "-U",
+      "postgres",
+      "-d",
+      "smoke_restore",
+    ],
+    undefined,
+    { stdinFile: file },
+  );
+  const sum = await checksum(withDb(superUrl, "smoke_restore"));
+  await query(
+    withDb(superUrl, "postgres"),
+    "DROP DATABASE smoke_restore WITH (FORCE)",
+  );
+  return sum;
+};
 
 await writeFile(
   process.env.LIZARDTAIL_HOST_CONFIG,
@@ -109,6 +179,14 @@ try {
     path.join(main, "server.cjs"),
     "require('http').createServer((q,r)=>r.end('ready')).listen(Number(process.env.PORT),'127.0.0.1')",
   );
+  // Migrations live outside the checkout so later ones keep main clean for finish.
+  await writeFile(
+    migrations,
+    `CREATE TABLE IF NOT EXISTS sample (id serial PRIMARY KEY, value text, note text);
+CREATE OR REPLACE FUNCTION bump() RETURNS void LANGUAGE sql SECURITY DEFINER
+  AS $$ INSERT INTO sample (value) VALUES ('definer') $$;
+`,
+  );
   await writeFile(
     path.join(main, "lizardtail.project.json"),
     JSON.stringify({
@@ -118,13 +196,15 @@ try {
         kind: "postgres",
         image,
         features: "shared-readonly",
-        keepBackups: 2,
-        migrate: [
+        keepBackups: 1,
+        migrate: ["node", wire, "--file", migrations],
+        seed: [
           "node",
           wire,
-          "CREATE TABLE IF NOT EXISTS sample (id serial PRIMARY KEY, value text)",
+          "--unless",
+          failSeed,
+          "INSERT INTO sample (value) VALUES ('seeded')",
         ],
-        seed: ["node", wire, "INSERT INTO sample (value) VALUES ('seeded')"],
       },
       services: {
         web: {
@@ -155,39 +235,38 @@ try {
     { mode: 0o755 },
   );
 
-  // Main: writable, migrated, with one main-only row.
+  // Main: writable and migrated, with enough non-ASCII rows that dumps cross
+  // many pipe-chunk boundaries inside multi-byte characters.
   instances.push([main, "main"]);
   await ok(main, "main", "plan");
   await ok(main, "main", "db", "migrate");
+  const mainPlan = await planOf(main, "main");
   const mainUrl = await url(main, "main");
-  await query(mainUrl, "INSERT INTO sample (value) VALUES ('main-data')");
+  await query(
+    mainUrl,
+    "INSERT INTO sample (value, note) SELECT 'main-data', repeat('€😀é', g) FROM generate_series(1, 400) g",
+  );
+  const mainSum = await checksum(mainUrl);
+  // Statement logging on: the read-only password must never reach the server log.
+  await query(mainUrl, [
+    "ALTER SYSTEM SET log_statement = 'all'",
+    "SELECT pg_reload_conf()",
+  ]);
 
   // Unforked feature: up/exec/refresh against main through the read-only login.
   instances.push([feature, "feature"]);
   const featurePlan = await planOf(feature, "feature");
-  assert.equal(featurePlan.ports.db !== undefined, true);
   const started = await ok(feature, "feature", "up");
   assert.match(started.stderr, /read-only; run lizardtail db fork/);
   assert.equal(JSON.parse(started.stdout).database, "shared-readonly");
   const sharedUrl = await url(feature, "feature");
-  const mainPort = (await planOf(main, "main")).ports.db;
+  const password = new URL(sharedUrl).password;
   assert.equal(new URL(sharedUrl).username, "lizardtail_readonly");
-  assert.equal(new URL(sharedUrl).port, String(mainPort));
-  assert.doesNotMatch(
-    started.stdout + started.stderr,
-    new RegExp(new URL(sharedUrl).password),
-  );
+  assert.equal(new URL(sharedUrl).port, String(mainPlan.ports.db));
+  assert.doesNotMatch(started.stdout + started.stderr, new RegExp(password));
   assert.equal(
     (
-      await ok(
-        feature,
-        "feature",
-        "exec",
-        "--",
-        "node",
-        wire,
-        "SELECT value FROM sample",
-      )
+      await ok(feature, "feature", "exec", "--", "node", wire, values_)
     ).stdout.trim(),
     "main-data",
   );
@@ -197,48 +276,75 @@ try {
     status.find((x) => x.instance === "feature").database,
     "shared-readonly",
   );
-  assert.doesNotMatch(
-    JSON.stringify(status),
-    new RegExp(new URL(sharedUrl).password),
+  assert.doesNotMatch(JSON.stringify(status), new RegExp(password));
+  const logs = spawnSync(
+    "docker",
+    ["--context", mainPlan.host.dockerContext, "logs", container(mainPlan)],
+    { encoding: "utf8" },
   );
+  assert.match(logs.stdout + logs.stderr, /SCRAM-SHA-256\$4096:/);
+  assert.doesNotMatch(logs.stdout + logs.stderr, new RegExp(password));
 
   // Read-only by privilege, not by session default.
-  await denied(
-    sharedUrl,
-    "INSERT INTO sample (value) VALUES ('x')",
-    "25006", // default_transaction_read_only
-  );
-  await denied(sharedUrl, [
+  await denied(sharedUrl, "INSERT INTO sample (value) VALUES ('x')", "25006");
+  const rw = (sql) => [
     "SET default_transaction_read_only = off",
+    "BEGIN READ WRITE",
+    sql,
+    "COMMIT",
+  ];
+  for (const sql of [
     "INSERT INTO sample (value) VALUES ('x')",
-  ]);
-  await denied(
-    sharedUrl,
-    "BEGIN READ WRITE; UPDATE sample SET value = 'x'; COMMIT",
-  );
-  await denied(sharedUrl, "BEGIN READ WRITE; DELETE FROM sample; COMMIT");
-  await denied(sharedUrl, "BEGIN READ WRITE; TRUNCATE sample; COMMIT");
-  await denied(
-    sharedUrl,
-    "BEGIN READ WRITE; CREATE TABLE intruder (id int); COMMIT",
-  );
-  await denied(
-    sharedUrl,
-    "BEGIN READ WRITE; SELECT nextval('sample_id_seq'); COMMIT",
-  );
-  await denied(
-    sharedUrl,
-    "BEGIN READ WRITE; ALTER TABLE sample ADD COLUMN x int; COMMIT",
-  );
+    "UPDATE sample SET value = 'x'",
+    "UPDATE sample SET note = 'x'",
+    "DELETE FROM sample",
+    "TRUNCATE sample",
+    "CREATE TABLE intruder (id int)",
+    "CREATE TEMP TABLE scratch (id int)",
+    "ALTER TABLE sample ADD COLUMN x int",
+    "SELECT nextval('sample_id_seq')",
+    "SELECT bump()",
+    "SELECT lo_create(0)",
+    "SELECT lo_creat(-1)",
+    "SELECT lo_from_bytea(0, 'x')",
+    "SELECT rolpassword FROM pg_authid",
+  ])
+    await denied(sharedUrl, rw(sql));
+  for (const database of ["postgres", "template1"])
+    await denied(withDb(sharedUrl, database), "SELECT 1", "28000");
   const wrong = new URL(sharedUrl);
   wrong.password = "0".repeat(48);
   await denied(wrong.href, "SELECT 1", "28P01");
-  assert.deepEqual(await rows(mainUrl, "SELECT value FROM sample"), [
-    "main-data",
-  ]);
-  const refused = await lt(feature, "feature", "db", "migrate");
-  assert.notEqual(refused.code, 0);
-  assert.match(refused.stderr, /run lizardtail db fork first/);
+  assert.equal(await checksum(mainUrl), mainSum);
+  await fails(
+    /run lizardtail db fork first/,
+    feature,
+    "feature",
+    "db",
+    "migrate",
+  );
+
+  // A later migration adds a SECURITY DEFINER routine and a table: readers
+  // are suspended meanwhile and re-validated afterwards.
+  await appendFile(
+    migrations,
+    `CREATE OR REPLACE FUNCTION bump2() RETURNS void LANGUAGE sql SECURITY DEFINER
+  AS $$ INSERT INTO sample (value) VALUES ('definer2') $$;
+CREATE TABLE IF NOT EXISTS later (v text);
+`,
+  );
+  await ok(main, "main", "db", "migrate");
+  await denied(sharedUrl, rw("SELECT bump2()"));
+  await denied(sharedUrl, rw("INSERT INTO later VALUES ('x')"));
+  assert.deepEqual(await rows(sharedUrl, "SELECT count(*) FROM later"), ["0"]);
+
+  // A column-level write grant to PUBLIC makes Lizardtail fail closed.
+  await query(mainUrl, "GRANT UPDATE (note) ON sample TO PUBLIC");
+  await fails(/can write sample/, feature, "feature", "exec", "--", "true");
+  await denied(sharedUrl, "SELECT 1", "28000"); // login disabled
+  await query(mainUrl, "REVOKE UPDATE (note) ON sample FROM PUBLIC");
+  await ok(feature, "feature", "exec", "--", "true");
+  assert.deepEqual(await rows(sharedUrl, "SELECT 1"), ["1"]);
 
   // Explicit fork: private copy through the clone path, running app restarted.
   const forked = await ok(feature, "feature", "db", "fork");
@@ -246,23 +352,14 @@ try {
   const forkUrl = await url(feature, "feature");
   assert.equal(new URL(forkUrl).username, "postgres");
   assert.equal(new URL(forkUrl).port, String(featurePlan.ports.db));
+  assert.equal(await checksum(forkUrl), mainSum); // non-ASCII clone is exact
   await query(forkUrl, "UPDATE sample SET value = 'feature-data'");
-  assert.deepEqual(await rows(mainUrl, "SELECT value FROM sample"), [
-    "main-data",
-  ]);
+  assert.equal(await checksum(mainUrl), mainSum);
   await ok(feature, "feature", "db", "migrate");
   await ok(feature, "feature", "refresh");
   assert.equal(
     (
-      await ok(
-        feature,
-        "feature",
-        "exec",
-        "--",
-        "node",
-        wire,
-        "SELECT value FROM sample",
-      )
+      await ok(feature, "feature", "exec", "--", "node", wire, values_)
     ).stdout.trim(),
     "feature-data",
   );
@@ -273,14 +370,13 @@ try {
     "forked",
   );
 
-  // Main reset: backup, end shared sessions, recreate empty, migrate, seed.
+  // Main reset that fails at seed: fenced, journaled, pre-reset backup pinned.
   instances.push([reader, "reader"]);
   await ok(reader, "reader", "up");
   const readerUrl = await url(reader, "reader");
-  const mainDir = (await planOf(main, "main")).dir;
   for (const n of [1, 2, 3])
-    await writeFile(path.join(mainDir, `backup-${n}.sql`), "old");
-  await writeFile(path.join(mainDir, "import.sql"), "kept");
+    await writeFile(path.join(mainPlan.dir, `backup-${n}.sql`), "old");
+  await writeFile(path.join(mainPlan.dir, "import.sql"), "kept");
   const sleeping = query(readerUrl, "SELECT pg_sleep(120)", {
     timeoutMs: 300000,
   }).then(
@@ -288,47 +384,71 @@ try {
     (e) => e.code ?? e.message,
   );
   await new Promise((r) => setTimeout(r, 1000));
-  const reset = await ok(main, "main", "db", "reset");
-  assert.match(reset.stderr, /Backed up main to .*backup-\d+\.sql/);
+  await writeFile(failSeed, "");
+  await fails(/Fix the cause and rerun/, main, "main", "db", "reset");
   assert.equal(await sleeping, "57P01"); // terminated by administrator command
-  assert.deepEqual(await rows(mainUrl, "SELECT value FROM sample"), ["seeded"]);
-  assert.deepEqual(await rows(readerUrl, "SELECT value FROM sample"), [
-    "seeded",
-  ]);
-  await denied(readerUrl, [
-    "SET default_transaction_read_only = off",
-    "INSERT INTO sample (value) VALUES ('x')",
-  ]);
-  assert.deepEqual(await rows(forkUrl, "SELECT value FROM sample"), [
-    "feature-data",
-  ]);
-  const backups = (await readdir(mainDir)).filter((f) =>
-    /^backup-\d+\.sql$/.test(f),
+  const pending = JSON.parse(
+    await readFile(path.join(mainPlan.dir, "reset.json"), "utf8"),
   );
-  assert.equal(backups.length, 2, backups.join(","));
-  assert.ok(backups.includes("backup-3.sql"), backups.join(","));
-  const newest = backups.find((f) => f !== "backup-3.sql");
-  assert.match(await readFile(path.join(mainDir, newest), "utf8"), /main-data/);
+  const pinned = path.basename(pending.backup);
+  assert.deepEqual(await backupsIn(mainPlan.dir), [
+    "backup-1.sql",
+    "backup-2.sql",
+    "backup-3.sql",
+    pinned,
+  ]);
   assert.equal(
-    await readFile(path.join(mainDir, "import.sql"), "utf8"),
+    await restoredChecksum(mainPlan, mainUrl, pending.backup),
+    mainSum,
+  );
+  await denied(readerUrl, "SELECT 1", "28000");
+  await fails(/did not complete/, reader, "reader", "exec", "--", "true");
+  await fails(/did not complete/, main, "main", "up");
+  // Crash between DROP and CREATE: the retry must recreate, not back up.
+  await query(withDb(mainUrl, "postgres"), "DROP DATABASE app WITH (FORCE)");
+  await fails(/Fix the cause and rerun/, main, "main", "db", "reset");
+  assert.deepEqual(await backupsIn(mainPlan.dir), [
+    "backup-1.sql",
+    "backup-2.sql",
+    "backup-3.sql",
+    pinned,
+  ]);
+  await rm(failSeed);
+  const resumed = await ok(main, "main", "db", "reset");
+  assert.match(resumed.stderr, /Resuming the interrupted reset/);
+  assert.deepEqual(await backupsIn(mainPlan.dir), [pinned]); // keepBackups: 1
+  assert.equal(
+    await restoredChecksum(mainPlan, mainUrl, pending.backup),
+    mainSum,
+  );
+  assert.equal(
+    await readFile(path.join(mainPlan.dir, "import.sql"), "utf8"),
     "kept",
   );
+  assert.deepEqual(await rows(mainUrl, values_), ["seeded"]);
+  await ok(reader, "reader", "exec", "--", "true");
+  assert.deepEqual(await rows(readerUrl, values_), ["seeded"]);
+  await denied(readerUrl, rw("INSERT INTO sample (value) VALUES ('x')"));
+  await denied(readerUrl, rw("SELECT bump2()"));
+  assert.deepEqual(await rows(forkUrl, values_), ["feature-data"]);
 
   // Finishing an unforked feature: main updated and backed up, nothing to drop.
   git(main, "worktree", "add", "-b", "integrate", merger);
-  git(merger, "merge", "--no-ff", "reader", "-m", "merged");
-  const merge = git(merger, "rev-parse", "HEAD");
-  git(merger, "push", "origin", "HEAD:main");
-  await writeFile(
-    metadata,
-    JSON.stringify({
-      state: "MERGED",
-      headRefOid: git(reader, "rev-parse", "HEAD"),
-      baseRefName: "main",
-      mergeCommit: { oid: merge },
-      url: "https://example.invalid/pull/1",
-    }),
-  );
+  const merged = async (branch, number) => {
+    git(merger, "merge", "--no-ff", branch, "-m", `merge ${branch}`);
+    git(merger, "push", "origin", "HEAD:main");
+    await writeFile(
+      metadata,
+      JSON.stringify({
+        state: "MERGED",
+        headRefOid: git(path.join(root, branch), "rev-parse", "HEAD"),
+        baseRefName: "main",
+        mergeCommit: { oid: git(merger, "rev-parse", "HEAD") },
+        url: `https://example.invalid/pull/${number}`,
+      }),
+    );
+  };
+  await merged("reader", 1);
   await ok(main, "main", "up");
   await ok(reader, "reader", "finish", "--pr", "1");
   const readerDir = (await planOf(reader, "reader")).dir;
@@ -337,14 +457,42 @@ try {
       .stage,
     "cleaned",
   );
-  assert.deepEqual(await rows(mainUrl, "SELECT value FROM sample"), ["seeded"]);
+  assert.deepEqual(await rows(mainUrl, values_), ["seeded"]);
+  const afterFinish = await backupsIn(mainPlan.dir);
+  assert.equal(afterFinish.length, 1);
+  assert.notEqual(afterFinish[0], pinned);
   assert.equal(
-    (await readdir(mainDir)).filter((f) => /^backup-\d+\.sql$/.test(f)).length,
-    2,
+    await restoredChecksum(
+      mainPlan,
+      mainUrl,
+      path.join(mainPlan.dir, afterFinish[0]),
+    ),
+    await checksum(mainUrl),
   );
   assert.notEqual((await lt(reader, "reader", "up")).code, 0);
+
+  // Finishing a forked feature removes its private container and volume only.
+  await merged("feature", 2);
+  await ok(feature, "feature", "finish", "--pr", "2");
+  for (const kind of ["container", "volume"]) {
+    const inspected = spawnSync(
+      "docker",
+      [
+        "--context",
+        featurePlan.host.dockerContext,
+        kind,
+        "inspect",
+        container(featurePlan),
+      ],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(inspected.status, 0, `${kind} still exists`);
+  }
+  assert.deepEqual(await rows(mainUrl, values_), ["seeded"]);
+  await fails(/finished/, feature, "feature", "db", "fork");
+  await fails(/finished/, feature, "feature", "exec", "--", "true");
   console.log(
-    "PASS: shared read-only main access (privilege-enforced, no secrets printed), migrate refusal, explicit fork, main reset+seed with session termination and backup retention, unforked finish",
+    "PASS: shared read-only access enforced by privilege (routines, large objects, temp, column grants, pg_authid, other databases; no plaintext in logs), fork with exact non-ASCII clone, journaled reset (failed seed and dropped database recover with pinned, restorable backup), opt-in retention, unforked and forked finish",
   );
 } catch (error) {
   journeyError = error;

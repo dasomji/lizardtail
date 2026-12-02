@@ -94,11 +94,16 @@ The runner builds this checkout's `dist` and invokes, in order:
    rows, and finished-instance restart is refused.
 5. `node scripts/smoke-shared.mjs`: real rootless PostgreSQL with
    `database.features: "shared-readonly"`, connecting through the managed
-   `DATABASE_URL` with the SCRAM client in `scripts/pg-wire.mjs`. Writes, DDL and
-   `nextval` are refused by privilege even after `SET default_transaction_read_only
-= off`; `db migrate` asks for a fork; `db fork` restarts the feature on a
-   private copy; `db reset` terminates shared sessions, reseeds main, keeps
-   `import.sql` and prunes backups to `keepBackups`; an unforked feature finishes.
+   `DATABASE_URL` with the SCRAM client in `scripts/pg-wire.mjs`. Writes, DDL,
+   temporary tables, `nextval`, `SECURITY DEFINER` routines (also from a later
+   migration), large-object creation and `pg_authid` are refused by privilege even
+   after `SET default_transaction_read_only = off`; other databases are rejected by
+   `pg_hba`; a column grant to `PUBLIC` disables the login; the password never
+   appears in the statement log. `db migrate` asks for a fork; `db fork` restarts
+   the feature on an exact non-ASCII copy; a failed `db reset` and a dropped
+   database both resume without a new backup, the pinned backup restores to the
+   pre-reset checksum and `keepBackups` applies only after success; unforked and
+   forked features finish and a finished feature cannot fork.
 
 Fixtures use temporary state/host config outside the checkout, exposure `none`
 and isolated port ranges. Only their recorded/labeled resources are cleaned.

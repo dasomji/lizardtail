@@ -13,14 +13,15 @@
   Its processes, endpoints and writable data are independent of main.
 - **Shared read-only feature**: with `database.features: "shared-readonly"`, a
   PostgreSQL feature instance that has not forked. Its `DATABASE_URL` reads main's
-  database through the privilege-limited `lizardtail_readonly` login.
+  `app` database through the privilege-limited `lizardtail_readonly` login.
 - **Fork**: `lizardtail db fork`, the explicit creation of a shared feature's
   private database copy from main; afterwards the feature is **forked** and
   behaves like a copy-mode feature.
-- **Main reset**: `lizardtail db reset --instance main`; backs up main, recreates
-  its database empty, migrates and runs `database.seed`.
+- **Main reset**: `lizardtail db reset --instance main`; fences main, backs it up,
+  recreates its database empty, migrates and runs `database.seed`. Its journal
+  `reset.json` marks a **pending reset** until it succeeds.
 - **Automatic backup**: a `backup-<ms>.sql`/`.sqlite` file written to main's state
-  directory by `finish` and main reset, pruned to `database.keepBackups`.
+  directory by `finish` and main reset. Kept unless `database.keepBackups` is set.
   `import.sql` is not an automatic backup.
 - **Endpoint**: a named ordered set of HTTP routes to services, with its own origin
   and gateway port. Exposure can be a named Tailscale Service, host HTTPS port or
