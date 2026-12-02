@@ -95,7 +95,11 @@ else:raise AssertionError('journey failure was suppressed')
   });
 }
 
-for (const name of ["smoke-bridge.mjs", "smoke-resources.mjs"]) {
+for (const name of [
+  "smoke-bridge.mjs",
+  "smoke-resources.mjs",
+  "smoke-shared.mjs",
+]) {
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     test(`${name} cleans once on ${signal}, repeated signals and concurrent finally`, async () => {
       const root = mkdtempSync(path.join(os.tmpdir(), "lt-signal-test-"));
@@ -195,7 +199,9 @@ const waitFor = file => new Promise(resolve => {
           calls,
         );
         assert.deepEqual(
-          readdirSync(root).filter((dir) => /^lt-(bridge|data)-/.test(dir)),
+          readdirSync(root).filter((dir) =>
+            /^lt-(bridge|data|shared)-/.test(dir),
+          ),
           [],
         );
       } finally {

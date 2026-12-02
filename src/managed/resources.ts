@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { Readable } from "node:stream";
-import { writeFile, readFile, rm } from "node:fs/promises";
+import { writeFile, readFile, rm, readdir } from "node:fs/promises";
 import path from "node:path";
 import { parseEnv } from "node:util";
 import {
@@ -119,7 +119,20 @@ export async function values(p: Plan) {
     result["hostname." + k] = new URL(v).hostname;
   }
   const c = await credentials(p);
-  if (p.project.database?.kind === "postgres") {
+  if ((await databaseState(p)) === "shared-readonly") {
+    const main = await mainPlan(p);
+    const ro = await json<{ password: string }>(
+      path.join(main.dir, READONLY_FILE),
+    ).catch(() => {
+      throw Error(
+        "Shared read-only access is not prepared; run lizardtail up or exec first",
+      );
+    });
+    result["database.url"] =
+      `postgresql://${READONLY_ROLE}:${ro.password}@127.0.0.1:${main.ports.db}/app`;
+    result["database.password"] = ro.password;
+    result["database.name"] = "app";
+  } else if (p.project.database?.kind === "postgres") {
     result["database.url"] =
       `postgresql://postgres:${c.password}@127.0.0.1:${p.ports.db}/app`;
     result["database.password"] = c.password;
@@ -150,10 +163,22 @@ async function mainPlan(p: Plan) {
     throw Error("Register and initialize main before creating feature data");
   return source;
 }
-export async function startDatabase(p: Plan) {
+/**
+ * Start (and for features, initialize) the instance's database. A shared
+ * read-only feature instead starts main's database and prepares the read-only
+ * role; `fork` forces the private copy through the existing clone path.
+ */
+export async function startDatabase(p: Plan, options: { fork?: boolean } = {}) {
   if (!p.project.database) return;
   const db = p.project.database;
   const readyFile = path.join(p.dir, "database.ready");
+  if (!options.fork && (await databaseState(p)) === "shared-readonly") {
+    const main = await mainPlan(p);
+    await assertMainReady(main);
+    await startDatabase(main);
+    await ensureReadonly(main);
+    return;
+  }
   if (db.kind === "sqlite") {
     if (!(await exists(readyFile))) {
       let source = db.source ? path.resolve(p.root, db.source) : undefined;
@@ -186,7 +211,10 @@ export async function startDatabase(p: Plan) {
       await docker(p, [
         "exec",
         name(p, "db"),
+        // TCP, not the socket: the image's init-time server listens only on the socket.
         "pg_isready",
+        "-h",
+        "127.0.0.1",
         "-U",
         "postgres",
         "-d",
@@ -200,13 +228,21 @@ export async function startDatabase(p: Plan) {
   }
   if (!(await exists(readyFile)) && p.instance !== "main") {
     const main = await mainPlan(p);
-    if (!(await exists(path.join(main.dir, "database.ready"))))
-      throw Error("Import or initialize main first");
+    await assertMainReady(main);
     await startDatabase(main);
     const dump = await dumpDatabase(main);
     await restore(p, dump);
     await atomic(readyFile, { at: new Date().toISOString(), source: main.id });
   }
+}
+export const RESET_FILE = "reset.json";
+async function assertMainReady(main: Plan) {
+  if (!(await exists(path.join(main.dir, "database.ready"))))
+    throw Error("Import or initialize main first");
+  if (await exists(path.join(main.dir, RESET_FILE)))
+    throw Error(
+      "Main's last db reset did not complete; rerun lizardtail db reset --instance main or restore its backup",
+    );
 }
 export async function dumpDatabase(p: Plan) {
   return docker(p, [
@@ -327,6 +363,169 @@ export async function importDump(p: Plan, file: string) {
   await writeFile(path.join(p.dir, "import.sql"), dump, { mode: 0o600 });
   await restore(p, dump);
   await markDatabase(p);
+}
+export const READONLY_ROLE = "lizardtail_readonly";
+const READONLY_FILE = "readonly.json";
+export type DatabaseState = "main" | "copy" | "shared-readonly" | "forked";
+export const sharedReadonly = (p: Plan) =>
+  p.project.database?.kind === "postgres" &&
+  p.project.database.features === "shared-readonly";
+/** How an instance's DATABASE_URL is backed; a feature forks by gaining `database.ready`. */
+export async function databaseState(
+  p: Plan,
+): Promise<DatabaseState | undefined> {
+  if (!p.project.database) return undefined;
+  if (p.instance === "main") return "main";
+  if (!sharedReadonly(p)) return "copy";
+  return (await exists(path.join(p.dir, "database.ready")))
+    ? "forked"
+    : "shared-readonly";
+}
+export async function psql(p: Plan, sql: string, database = "app") {
+  return docker(
+    p,
+    [
+      "exec",
+      "-i",
+      name(p, "db"),
+      "psql",
+      "-X",
+      "-q",
+      "-At",
+      "-v",
+      "ON_ERROR_STOP=1",
+      "-U",
+      "postgres",
+      "-d",
+      database,
+    ],
+    sql,
+  );
+}
+/**
+ * Idempotent SQL for main's read-only login. Privileges come only from
+ * pg_read_all_data (SELECT on tables/views/sequences, USAGE on schemas); the
+ * session default is defence in depth because a client can SET it off. The
+ * checks refuse shared access if any effective write privilege remains.
+ */
+export function readonlySql(password: string) {
+  if (!/^[a-f0-9]{32,}$/.test(password))
+    throw Error("Invalid generated read-only password");
+  const role = READONLY_ROLE;
+  return `DO $$ BEGIN
+  IF current_setting('server_version_num')::int < 140000 THEN
+    RAISE EXCEPTION 'database.features "shared-readonly" requires PostgreSQL 14+ (pg_read_all_data)';
+  END IF;
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '${role}') THEN
+    CREATE ROLE ${role};
+  END IF;
+  IF EXISTS (SELECT FROM pg_namespace WHERE nspname = 'public') THEN
+    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+  END IF;
+END $$;
+ALTER ROLE ${role} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT PASSWORD '${password}';
+ALTER ROLE ${role} SET default_transaction_read_only = on;
+GRANT pg_read_all_data TO ${role};
+DO $$ BEGIN
+  IF EXISTS (SELECT FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
+             JOIN pg_roles r ON r.oid = m.member
+             WHERE r.rolname = '${role}' AND g.rolname <> 'pg_read_all_data') THEN
+    RAISE EXCEPTION '${role} has unexpected role memberships; refusing shared access';
+  END IF;
+  IF has_database_privilege('${role}', current_database(), 'CREATE')
+     OR EXISTS (SELECT FROM pg_namespace WHERE has_schema_privilege('${role}', oid, 'CREATE')) THEN
+    RAISE EXCEPTION '${role} can create objects; refusing shared access';
+  END IF;
+  IF EXISTS (SELECT FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+               AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+               AND (has_table_privilege('${role}', c.oid, 'INSERT')
+                 OR has_table_privilege('${role}', c.oid, 'UPDATE')
+                 OR has_table_privilege('${role}', c.oid, 'DELETE')
+                 OR has_table_privilege('${role}', c.oid, 'TRUNCATE'))) THEN
+    RAISE EXCEPTION '${role} has write privileges on a table (check PUBLIC grants); refusing shared access';
+  END IF;
+  IF EXISTS (SELECT FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+               AND c.relkind = 'S'
+               AND (has_sequence_privilege('${role}', c.oid, 'UPDATE')
+                 OR has_sequence_privilege('${role}', c.oid, 'USAGE'))) THEN
+    RAISE EXCEPTION '${role} can advance a sequence (check PUBLIC grants); refusing shared access';
+  END IF;
+END $$;
+`;
+}
+/** Create or verify main's read-only login; the password stays in main's private state. */
+export async function ensureReadonly(main: Plan) {
+  const file = path.join(main.dir, READONLY_FILE);
+  if (!(await exists(file)))
+    await atomic(file, { password: randomBytes(24).toString("hex") });
+  const { password } = await json<{ password: string }>(file);
+  await psql(main, readonlySql(password));
+}
+/** Block new read-only logins and end existing ones (used before replacing main). */
+export async function terminateReadonly(main: Plan) {
+  await psql(
+    main,
+    `DO $$ BEGIN
+  IF EXISTS (SELECT FROM pg_roles WHERE rolname = '${READONLY_ROLE}') THEN
+    ALTER ROLE ${READONLY_ROLE} NOLOGIN;
+  END IF;
+END $$;
+SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename = '${READONLY_ROLE}';
+`,
+    "postgres",
+  );
+}
+/** Replace main's database with an empty one; callers stop main's apps first. */
+export async function recreateDatabase(p: Plan) {
+  const db = p.project.database;
+  if (!db) throw Error("No database");
+  if (db.kind === "sqlite") {
+    await writeFile(path.join(p.dir, "database.sqlite"), "", { mode: 0o600 });
+    return;
+  }
+  await terminateReadonly(p);
+  await psql(
+    p,
+    `SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = 'app' AND pid <> pg_backend_pid();
+DROP DATABASE IF EXISTS app;
+CREATE DATABASE app;
+`,
+    "postgres",
+  );
+}
+export const BACKUP = /^backup-(\d+)\.(sql|sqlite)$/;
+/** Keep the newest `keep` automatic backups; never touches import.sql or other files. */
+export async function pruneBackups(dir: string, keep: number) {
+  const backups = (await readdir(dir))
+    .map((f) => ({ f, m: BACKUP.exec(f) }))
+    .filter((x) => x.m)
+    .sort((a, b) => Number(b.m![1]) - Number(a.m![1]));
+  const removed = backups.slice(keep).map((x) => x.f);
+  for (const f of removed) await rm(path.join(dir, f));
+  return removed;
+}
+export const DEFAULT_KEEP_BACKUPS = 10;
+/** Write a private backup of main's database, then apply retention. */
+export async function backupDatabase(p: Plan) {
+  const db = p.project.database;
+  if (!db) return undefined;
+  let file: string;
+  if (db.kind === "postgres") {
+    file = path.join(p.dir, `backup-${Date.now()}.sql`);
+    await writeFile(file, await dumpDatabase(p), { mode: 0o600 });
+  } else {
+    file = path.join(p.dir, `backup-${Date.now()}.sqlite`);
+    await run("python3", [
+      "-c",
+      "import sqlite3,sys; s=sqlite3.connect(sys.argv[1]);d=sqlite3.connect(sys.argv[2]);s.backup(d);d.close();s.close()",
+      path.join(p.dir, "database.sqlite"),
+      file,
+    ]);
+  }
+  await pruneBackups(p.dir, db.keepBackups ?? DEFAULT_KEEP_BACKUPS);
+  return file;
 }
 export async function storageClient(p: Plan) {
   const c = await credentials(p);

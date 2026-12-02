@@ -78,8 +78,36 @@ mount of an existing database requires an explicit data upgrade.
 ```
 
 `source: "import"` blocks starting main until its deliberate import completes.
-Omit it only when a fresh main database is intended. `cwd` sets migration working
-directory. SQLite uses `{"kind":"sqlite","source":"database/database.sqlite",
+Omit it only when a fresh main database is intended. `cwd` sets the migration and
+seed working directory.
+
+Further PostgreSQL database options:
+
+```json
+{
+  "features": "shared-readonly",
+  "seed": ["pnpm", "db:seed:dev"],
+  "keepBackups": 10
+}
+```
+
+- `features`: `"copy"` (default) gives every feature instance a private copy of
+  main on first start. `"shared-readonly"` (PostgreSQL 14+) instead points an
+  unforked feature's `DATABASE_URL` at main's database through the login role
+  `lizardtail_readonly`, which holds only `pg_read_all_data`. Writes, DDL and
+  `nextval` fail at the database even if a client turns the session's
+  `default_transaction_read_only` off. `lizardtail db fork` creates the private
+  copy (the same clone path as copy mode) and switches the instance to it.
+  Lizardtail refuses shared access if the role would hold any other membership
+  or an effective write/create privilege, for example through `PUBLIC` grants.
+- `seed`: command run after `migrate` by `lizardtail db reset --instance main`,
+  with the managed environment against the empty, migrated main database.
+- `keepBackups`: automatic `backup-<ms>.sql`/`.sqlite` files to retain in main's
+  state directory (default 10). Older ones are deleted after each new backup;
+  `import.sql` and other files are never deleted automatically.
+
+Registered instances keep the manifest from their last `plan`/`up`; re-plan an
+instance (main included) after changing these options. SQLite uses `{"kind":"sqlite","source":"database/database.sqlite",
 "migrate":["php","artisan","migrate","--force"]}` and copies the existing
 main source using Python's backup API. Features always copy initialized main.
 
@@ -91,14 +119,16 @@ Available substitutions in commands/environment:
 
 - `${root}`, `${instance}`, `${port.SERVICE}`
 - `${origin.ENDPOINT}`, `${hostname.ENDPOINT}`
-- `${database.url}`, `${database.password}`, `${database.name}` (PostgreSQL)
+- `${database.url}`, `${database.password}`, `${database.name}` (PostgreSQL); an unforked
+  shared feature receives main's read-only login here
 - `${database.path}`, `${database.url}` (SQLite)
 - `${storage.bucket}`, `${storage.accessKey}`, `${storage.secretKey}`
 - `${storage.endpoint}`, `${storage.internalEndpoint}`
 
 Managed `DATABASE_URL` always overrides dotenv values. Framework loaders must
 not overwrite it later. Additional service environment overrides project env.
-Secrets are held in private host state, never emitted by plan/status.
+Secrets, including the read-only role's password in main's `readonly.json`, are
+held in private host state, never emitted by plan/status.
 
 Host file `~/.config/lizardtail/host.json`:
 

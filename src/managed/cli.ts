@@ -34,9 +34,13 @@ import {
   stopResources,
   markDatabase,
   importDatabase,
-  dumpDatabase,
   rootless,
-  values,
+  databaseState,
+  backupDatabase,
+  recreateDatabase,
+  ensureReadonly,
+  sharedReadonly,
+  RESET_FILE,
 } from "./resources.js";
 const entry = fileURLToPath(new URL("../index.js", import.meta.url));
 export function portsFromServe(status: any): number[] {
@@ -254,7 +258,11 @@ export async function up(p: Plan) {
   try {
     await ensureServices(p);
     await startDatabase(p);
-    if (p.project.database) {
+    if ((await databaseState(p)) === "shared-readonly")
+      console.error(
+        `${p.instance}: using main's database read-only; run lizardtail db fork before migrations or writes`,
+      );
+    else if (p.project.database) {
       if (
         p.instance === "main" &&
         p.project.database.source === "import" &&
@@ -380,19 +388,7 @@ async function finish(p: Plan, pr: string) {
   await run("git", ["merge", "--ff-only", target], { cwd: main.root });
   const updated = await plan(main.root, "main");
   await startDatabase(updated);
-  if (updated.project.database?.kind === "postgres")
-    await writeFile(
-      path.join(updated.dir, `backup-${Date.now()}.sql`),
-      await dumpDatabase(updated),
-      { mode: 0o600 },
-    );
-  else if (updated.project.database)
-    await run("python3", [
-      "-c",
-      "import sqlite3,sys; s=sqlite3.connect(sys.argv[1]);d=sqlite3.connect(sys.argv[2]);s.backup(d);d.close();s.close()",
-      path.join(updated.dir, "database.sqlite"),
-      path.join(updated.dir, `backup-${Date.now()}.sqlite`),
-    ]);
+  await backupDatabase(updated);
   for (const c of updated.project.update ?? []) await action(updated, c);
   await up(updated);
   await atomic(journal, { stage: "main-ready", pr: meta.url, head, target });
@@ -408,6 +404,68 @@ async function finish(p: Plan, pr: string) {
   await atomic(journal, { stage: "cleaned", pr: meta.url, head, target });
   for (const f of ["database.ready", "storage.ready"])
     await rm(path.join(p.dir, f), { force: true });
+}
+export const forkHint = (p: Plan) =>
+  `${p.instance} uses main's database read-only (database.features "shared-readonly"); run lizardtail db fork first to create a private copy`;
+/** Give a shared read-only feature its private copy and switch DATABASE_URL to it. */
+export async function fork(p: Plan) {
+  if (p.instance === "main")
+    throw Error(
+      "Main is always writable; db fork applies to feature instances",
+    );
+  if (!p.project.database) throw Error("No database");
+  if (!sharedReadonly(p))
+    throw Error(
+      'db fork requires database.features "shared-readonly"; copy-mode features already get a private copy',
+    );
+  if ((await databaseState(p)) === "forked") {
+    console.error(`${p.instance} already has a private database copy`);
+    return;
+  }
+  const running = await alive(p.unit);
+  if (running) await down(p);
+  await startDatabase(p, { fork: true });
+  console.error(
+    `${p.instance}: forked main's database; DATABASE_URL now points to the private copy`,
+  );
+  if (running) await up(p);
+}
+/** Back up main, recreate its database empty, migrate, then run database.seed. */
+export async function reset(p: Plan) {
+  if (p.instance !== "main")
+    throw Error(
+      "db reset applies to main (--instance main); features fork from main",
+    );
+  const db = p.project.database;
+  if (!db) throw Error("No database");
+  if (!db.seed)
+    throw Error(
+      "db reset requires a database.seed command (after editing the manifest, run lizardtail plan --instance main)",
+    );
+  const running = await alive(p.unit);
+  if (running) await down(p);
+  await startDatabase(p);
+  const backup =
+    db.kind === "sqlite" && !(await exists(path.join(p.dir, "database.sqlite")))
+      ? undefined
+      : await backupDatabase(p);
+  if (backup) console.error(`Backed up main to ${backup}`);
+  // Until this marker is removed, features neither connect read-only nor fork.
+  const marker = path.join(p.dir, RESET_FILE);
+  await atomic(marker, { at: new Date().toISOString(), backup });
+  try {
+    await recreateDatabase(p);
+    await action(p, db.migrate, db.cwd);
+    await action(p, db.seed, db.cwd);
+  } catch (e) {
+    throw Error(
+      `Main reset failed after backup ${backup ?? "(none)"}; shared features stay disconnected until a reset succeeds. ${String(e)}`,
+    );
+  }
+  await markDatabase(p);
+  await rm(marker);
+  if (sharedReadonly(p)) await ensureReadonly(p);
+  if (running) await up(p);
 }
 export async function managed(argv: string[]): Promise<boolean> {
   if (argv[0] === "_managed-worker") {
@@ -498,6 +556,7 @@ export async function managed(argv: string[]): Promise<boolean> {
         root: p.root,
         unit: p.unit,
         urls: p.origins,
+        database: await databaseState(p),
         active: await alive(p.unit),
         runtime: await json(path.join(p.dir, "runtime.json"), null),
       })),
@@ -542,6 +601,7 @@ export async function managed(argv: string[]): Promise<boolean> {
     if (!executable.length) throw Error("Use exec -- COMMAND ARG...");
     if (
       p.project.database &&
+      (await databaseState(p)) !== "shared-readonly" &&
       !(await exists(path.join(p.dir, "database.ready")))
     )
       throw Error("Initialize the local database first");
@@ -554,9 +614,13 @@ export async function managed(argv: string[]): Promise<boolean> {
       await importDump(p, path.resolve(dumpSource));
     else if (args[1] === "import" && source)
       await importDatabase(p, path.resolve(source), sourceKey);
+    else if (args[1] === "fork") await fork(p);
+    else if (args[1] === "reset") await reset(p);
     else if (args[1] === "migrate") {
-      await startDatabase(p);
       if (!p.project.database) throw Error("No database");
+      if ((await databaseState(p)) === "shared-readonly")
+        throw Error(forkHint(p));
+      await startDatabase(p);
       if (
         p.instance === "main" &&
         p.project.database.source === "import" &&
@@ -565,7 +629,10 @@ export async function managed(argv: string[]): Promise<boolean> {
         throw Error("Import main before migrating");
       await action(p, p.project.database.migrate, p.project.database.cwd);
       await markDatabase(p);
-    } else throw Error("Use db import --source-env-file FILE or db migrate");
+    } else
+      throw Error(
+        "Use db import --source-env-file FILE, db migrate, db fork or db reset --instance main",
+      );
   }
   console.log(
     JSON.stringify(
@@ -575,6 +642,7 @@ export async function managed(argv: string[]): Promise<boolean> {
         root: p.root,
         ports: p.ports,
         urls: p.origins,
+        database: await databaseState(p),
         unit: p.unit,
         services: Object.entries(p.names).map(([endpoint, name]) => ({
           endpoint,

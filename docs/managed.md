@@ -17,6 +17,7 @@ lizardtail up --instance main
 # In a feature worktree with the manifest:
 lizardtail plan                       # stable worktree identity and reservations
 lizardtail db migrate                 # clone main before schema changes
+lizardtail db fork                    # shared-readonly: private copy before writes
 lizardtail up                         # survives the agent/terminal
 lizardtail exec -- pnpm db:generate   # tools with the local instance environment
 lizardtail status
@@ -25,6 +26,12 @@ lizardtail refresh                    # explicit build/collectstatic/restart wor
 lizardtail down                       # retains data and URL reservations
 lizardtail finish --pr 123            # merged exact head, clean feature and main required
 ```
+
+`lizardtail db reset --instance main` rebuilds main from `database.seed`: it backs
+up main, ends shared read-only sessions, recreates the database empty, migrates and
+seeds, restarting main's preview if it was running. A failed reset leaves a
+`reset.json` marker that keeps features from connecting or forking until a reset
+succeeds. Forks are independent and unaffected.
 
 `db import` is only for an uninitialized PostgreSQL main. Verify the source is
 **development** before invoking it. It copies data without changing the remote
@@ -49,13 +56,22 @@ to unrelated system services; registry ports must stay dedicated to Lizardtail.
 Do not globally reset Serve or prune Docker resources.
 
 PostgreSQL copies use pg_dump/restore; SQLite uses its online backup API. A feature
-gets independent data. Stopping containers retains volumes; restarting resumes
+gets independent data, unless the project opts into `database.features:
+"shared-readonly"`. Then an unforked feature reads main's live database through a
+privilege-limited login on main's loopback port, skips migrations on `up`, and
+`db migrate` refuses until `lizardtail db fork`. Anything that writes, including
+logging in to an app that stores sessions, needs a fork. `status` reports each
+instance's `database` as `main`, `copy`, `shared-readonly` or `forked`. Stopping
+main or its database interrupts shared features until main's database runs again;
+a feature's `up`, `exec` or `refresh` starts it. Stopping containers retains volumes; restarting resumes
 existing state. Finishing fetches/fast-forwards main, creates a private backup,
 runs update actions/migrations and waits for supervised startup before deleting
 feature resources. It does not merge feature data rows into main or remove Git
 worktrees. Its journal is `finish.json` in the instance state directory. If main
 fails, feature resources remain. Review main in the browser before removing the
-feature worktree. Backups require deliberate retention management.
+feature worktree. An unforked shared feature has no database to remove. Main keeps
+the newest `database.keepBackups` automatic backups (default 10) and never prunes
+`import.sql`.
 
 SeaweedFS uses a separate bucket store per instance. Feature initialization copies
 main objects. Use the browser storage origin for presigning and the loopback

@@ -10,7 +10,7 @@ belong to L3 on Coolify, never GitHub CI.
 | L0 · edit         | `npm run typecheck`; `npm run build && npx tsx --test tests/index.test.ts` (wrapper), `tests/managed.test.ts` (managed), or `tests/checks.test.ts`, `tests/verify-command.test.ts` and `tests/smoke-cleanup.test.ts` (tooling) | Focus the touched seam; build before tests that use `dist`.                                                                             |
 | L1 · commit       | `npm run hooks:install` once; then normal `git commit`. Explicit rerun: `.githooks/pre-commit` or `npm run check:fast`                                                                                                         | Staged format, typecheck, build, related tests. Aim below 60 s. Duration is printed per run.                                            |
 | L2 · review entry | `npm run check:full`                                                                                                                                                                                                           | Build, tracked-file Prettier check, every test, CLI `--help` success and invalid-manifest refusal. Budget 90 s on Coolify.              |
-| L3 · functional   | `npm run verify:app`                                                                                                                                                                                                           | Build this checkout and all four disposable host journeys below. Allow 15 minutes per journey; prerequisite probes time out after 30 s. |
+| L3 · functional   | `npm run verify:app`                                                                                                                                                                                                           | Build this checkout and all five disposable host journeys below. Allow 15 minutes per journey; prerequisite probes time out after 30 s. |
 | L5 · CI           | GitHub Actions job `test`, running `npm ci` then `npm run check:full`                                                                                                                                                          | Ubuntu/Node 22, same L2 command. Never invokes L3. Observe the actual PR check; local results do not imply CI passed.                   |
 
 `npm run lint` checks tracked supported first-party files with Prettier. Generated
@@ -92,6 +92,13 @@ The runner builds this checkout's `dist` and invokes, in order:
    metadata; unmerged refusal, divergent main leaves the supervisor running,
    failed migration retains backup/feature data, successful finish preserves main
    rows, and finished-instance restart is refused.
+5. `node scripts/smoke-shared.mjs`: real rootless PostgreSQL with
+   `database.features: "shared-readonly"`, connecting through the managed
+   `DATABASE_URL` with the SCRAM client in `scripts/pg-wire.mjs`. Writes, DDL and
+   `nextval` are refused by privilege even after `SET default_transaction_read_only
+= off`; `db migrate` asks for a fork; `db fork` restarts the feature on a
+   private copy; `db reset` terminates shared sessions, reseeds main, keeps
+   `import.sql` and prunes backups to `keepBackups`; an unforked feature finishes.
 
 Fixtures use temporary state/host config outside the checkout, exposure `none`
 and isolated port ranges. Only their recorded/labeled resources are cleaned.
@@ -99,7 +106,7 @@ Cleanup failure fails the rung; the runner reports suppressed cleanup errors as
 failures too. It attempts later journeys after an earlier journey fails, then exits
 nonzero if any failed. Journey stdout/stderr stream as they arrive. A 15-minute
 timeout sends SIGINT, allows 120 seconds for cleanup, then escalates to SIGTERM
-and, after another 120 seconds, SIGKILL. Both Node smokes use the same cleanup
+and, after another 120 seconds, SIGKILL. The Node smokes use the same cleanup
 promise for SIGINT, SIGTERM and `finally`; repeated signals cannot run cleanup
 twice, and an interrupted smoke exits nonzero. Cleanup duration is printed.
 A Coolify SIGINT teardown measured 7.93 seconds for two PostgreSQL containers,
