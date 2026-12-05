@@ -589,6 +589,16 @@ CREATE TABLE IF NOT EXISTS later (v text);
   await denied(readerUrl, rw("SELECT bump2()"));
   assert.deepEqual(await rows(forkUrl, values_), ["feature-data"]);
 
+  // up of a running shared feature repairs the reader, e.g. after someone
+  // changed the shared login's password.
+  await query(
+    withDb(mainUrl, "postgres"),
+    "ALTER ROLE lizardtail_readonly PASSWORD 'changed-by-someone'",
+  );
+  await denied(readerUrl, "SELECT 1", "28P01");
+  await ok(reader, "reader", "up");
+  assert.deepEqual(await rows(readerUrl, "SELECT 1"), ["1"]);
+
   // Crash after the ACL was replayed but before the journal was removed: the
   // rerun only cleans up and never drops or renames anything.
   await query(mainUrl, "INSERT INTO sample (value) VALUES ('after-reset')");
@@ -701,8 +711,36 @@ CREATE TABLE IF NOT EXISTS later (v text);
   assert.deepEqual(await rows(mainUrl, values_), ["seeded"]);
   await fails(/finished/, feature, "feature", "db", "fork");
   await fails(/finished/, feature, "feature", "exec", "--", "true");
+
+  // Main switched back to copy mode: its next update leaves the login it
+  // managed before disabled.
+  const canLogin = async () =>
+    (
+      await rows(
+        withDb(mainUrl, "postgres"),
+        "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'lizardtail_readonly'",
+      )
+    )[0];
+  assert.equal(await canLogin(), "t");
+  const manifestFile = path.join(main, "lizardtail.project.json");
+  const sharedManifest = JSON.parse(await readFile(manifestFile, "utf8"));
+  await ok(main, "main", "down");
+  await writeFile(
+    manifestFile,
+    JSON.stringify({
+      ...sharedManifest,
+      database: { ...sharedManifest.database, features: "copy" },
+    }),
+  );
+  await ok(main, "main", "plan");
+  try {
+    await ok(main, "main", "db", "migrate");
+    assert.equal(await canLogin(), "f");
+  } finally {
+    git(main, "checkout", "--", "lizardtail.project.json");
+  }
   console.log(
-    "PASS: shared read-only access enforced by privilege (routines, large objects, temp, column and MAINTAIN grants, pg_authid, other databases, hba errors; no plaintext in server or service logs), main refresh drains readers, fork with exact non-ASCII clone, swap-by-rename reset (original kept intact with its ACL; fenced new app incl. direct and delegated grants; failed seed, mid-swap and post-unfence crashes recover; abort and completed --restore-previous; delegated ACL replayed by its grantor, database and per-role settings carried over; extra dump restores like an import), opt-in retention of backups and previous databases, unforked, forked and repeated finish",
+    "PASS: shared read-only access enforced by privilege (routines, large objects, temp, column and MAINTAIN grants, pg_authid, other databases, hba errors; no plaintext in server or service logs), main refresh drains readers, fork with exact non-ASCII clone, swap-by-rename reset (original kept intact with its ACL; fenced new app incl. direct and delegated grants; failed seed, mid-swap and post-unfence crashes recover; abort and completed --restore-previous; delegated ACL replayed by its grantor, database and per-role settings carried over; extra dump restores like an import), up repairs a running feature's reader, copy-mode main retires it, opt-in retention of backups and previous databases, unforked, forked and repeated finish",
   );
 } catch (error) {
   journeyError = error;

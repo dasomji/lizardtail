@@ -111,7 +111,9 @@ The runner builds this checkout's `dist` and invokes, in order:
    grantor and carries database and per-role settings, its extra dump restores
    like an import, `keepBackups` limits both files and previous databases, a
    journal left at `unfenced` resumes without dropping or renaming, and
-   `--restore-previous` after completion swaps back and forth. Unforked and forked features finish, a repeated
+   `--restore-previous` after completion swaps back and forth. `up` of a
+   running shared feature repairs a reader whose password was changed, and a
+   main switched back to `copy` disables the login on its next migrate. Unforked and forked features finish, a repeated
    finish leaves its journal unchanged and a finished feature cannot fork.
 
 Fixtures use temporary state/host config outside the checkout, exposure `none`
