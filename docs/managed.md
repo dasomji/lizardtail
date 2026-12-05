@@ -17,6 +17,7 @@ lizardtail up --instance main
 # In a feature worktree with the manifest:
 lizardtail plan                       # stable worktree identity and reservations
 lizardtail db migrate                 # clone main before schema changes
+lizardtail db fork                    # shared-readonly: private copy before writes
 lizardtail up                         # survives the agent/terminal
 lizardtail exec -- pnpm db:generate   # tools with the local instance environment
 lizardtail status
@@ -25,6 +26,47 @@ lizardtail refresh                    # explicit build/collectstatic/restart wor
 lizardtail down                       # retains data and URL reservations
 lizardtail finish --pr 123            # merged exact head, clean feature and main required
 ```
+
+`lizardtail db reset --instance main` rebuilds a PostgreSQL main from
+`database.seed` without destroying its data. SQLite main has no reset; the
+command refuses it. A reset refuses to start while main's database ACL has
+grant options or grants made by a role other than the owner (see
+[delegated database grants](out-of-scope/delegated-database-grants-in-reset.md)).
+It stops main's preview, disables the shared login and waits until no session
+remains, writes an extra plain dump, and creates a fresh database next to `app`
+that no non-superuser can connect to, with `app`'s database-level settings
+(`ALTER DATABASE … SET`, `ALTER ROLE … IN DATABASE … SET`) already in place.
+It then renames `app` to `app_prev_<ts>` (main's **previous database**, the
+real backup, recorded in `previous.json`), renames the fresh database to `app`,
+runs `database.migrate` and `database.seed` as the superuser, gives `app` the
+previous database's ACL, re-enables shared readers and restarts main if it was
+running. Every step is journaled durably in `reset.json`. While it exists,
+features neither connect nor fork; main's `up`, `exec`, `refresh`,
+`db migrate`, `db import` and `finish` refuse; and nothing is pruned. Rerunning
+`db reset` resumes; a failed migrate or seed is retried on a fresh database,
+and the failed one is kept as `app_failed_<ts>_<n>` (a migration may have
+granted access and a client written to it; retention treats it like a
+previous database). A rerun drops only a database this reset created, under
+the name and OID it journaled, on which no migrate or seed ran; anything it
+cannot prove is its own is left alone and reported.
+
+`lizardtail db reset --instance main --restore-previous` puts main's previous
+database back. On a pending reset whose new database was never reachable
+(before seeding finished) it aborts: the new database is dropped (or kept as
+`app_failed_<ts>_<n>` if migrate or seed ran on it) and `app_prev_<ts>`
+renamed back to `app`, with its data, ACL and settings untouched. From then
+on, and after a completed reset, it swaps the newest previous database in and
+keeps the current one as a newer `app_prev_<ts>`, so the swap can be repeated
+and nothing is dropped. A previous database that was set aside before it got
+main's ACL is promoted only with the current database's ACL replayed onto it;
+if that ACL cannot be carried over, the restore refuses. Forks are independent
+and unaffected.
+
+Shared read-only mode protects main against accidental writes from unforked
+features and against data loss during reset, finish and retention. It does not
+defend against a hostile local client with superuser credentials; see
+[ADR 0004](adr/0004-shared-readonly-main-database-with-explicit-fork.md) for the
+accepted residual risks.
 
 `db import` is only for an uninitialized PostgreSQL main. Verify the source is
 **development** before invoking it. It copies data without changing the remote
@@ -49,13 +91,42 @@ to unrelated system services; registry ports must stay dedicated to Lizardtail.
 Do not globally reset Serve or prune Docker resources.
 
 PostgreSQL copies use pg_dump/restore; SQLite uses its online backup API. A feature
-gets independent data. Stopping containers retains volumes; restarting resumes
+gets independent data, unless the project opts into `database.features:
+"shared-readonly"`. Then an unforked feature reads main's live database through a
+privilege-limited login on main's loopback port, skips migrations on `up`, and
+`db migrate` refuses until `lizardtail db fork`. Anything that writes, including
+logging in to an app that stores sessions, needs a fork. `status` reports each
+instance's `database` as `main`, `copy`, `shared-readonly` or `forked`. Stopping
+main or its database interrupts shared features until main's database runs again;
+a feature's `up`, `exec` or `refresh` starts it. Stopping containers retains volumes; restarting resumes
 existing state. Finishing fetches/fast-forwards main, creates a private backup,
 runs update actions/migrations and waits for supervised startup before deleting
 feature resources. It does not merge feature data rows into main or remove Git
 worktrees. Its journal is `finish.json` in the instance state directory. If main
 fails, feature resources remain. Review main in the browser before removing the
-feature worktree. Backups require deliberate retention management.
+feature worktree. An unforked shared feature has no database to remove. Backups
+are streamed to a private temporary file, checked to end with pg_dump's completion
+footer and renamed into place. They are plain SQL (`--no-owner --no-acl`) and load
+with `db import --source-dump-file` into an uninitialized main; `pg_dump --create`
+dumps are refused with a message. Backups and previous databases are kept
+indefinitely unless `database.keepBackups` is set (`.sqlite` backups follow the
+same setting; previous databases are pruned only when recorded in
+`previous.json` under the same name and OID); `import.sql` is never pruned.
+Opting main into shared read-only mode restarts its PostgreSQL once so the
+loaded `pg_hba.conf` is exactly the file. It refuses while main's
+`pg_hba.conf` or `postgresql.conf` on disk has errors, checks the new file
+before the restart, and puts the previous file back (starting main again) if
+the server does not come back. If main's mode changes what backs a running
+feature's database (shared versus a private copy), that feature's `up` fails
+with a hint instead of serving the old database URL; a forked feature is
+unaffected. Lizardtail redacts the shared read-only password from its own errors,
+`status`, `doctor`, `logs` and the captured output of shared features'
+services; output of an explicit `lizardtail exec` is passed through unchanged. Lizardtail 0.2.0 and earlier decoded dump
+output chunk by chunk, so their `backup-*.sql` files, feature clones, and both
+`import.sql` and main's data from `db import --source-env-file` can contain U+FFFD
+where a multi-byte character crossed a 64 KiB pipe boundary. Treat those backups
+as suspect; `db import --source-dump-file` read its file directly and was not
+affected.
 
 SeaweedFS uses a separate bucket store per instance. Feature initialization copies
 main objects. Use the browser storage origin for presigning and the loopback

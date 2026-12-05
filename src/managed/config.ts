@@ -30,6 +30,12 @@ export interface Project {
     source?: string;
     migrate: string[];
     cwd?: string;
+    /** Feature data: private copy per feature (default) or main read-only until `db fork`. */
+    features?: "copy" | "shared-readonly";
+    /** Run after migrations by `db reset` against an empty main database. */
+    seed?: string[];
+    /** Automatic main backups to retain; older `backup-*` files are pruned. */
+    keepBackups?: number;
   };
   storage?: { image: string };
   update?: string[][];
@@ -120,6 +126,17 @@ export function validateProject(p: Project): Project {
       throw Error("Unsupported PostgreSQL volumePath");
     if (p.database.kind === "postgres" && !p.database.image)
       throw Error("Pin a postgres image");
+    const features = p.database.features ?? "copy";
+    if (!["copy", "shared-readonly"].includes(features))
+      throw Error('database.features must be "copy" or "shared-readonly"');
+    if (features === "shared-readonly" && p.database.kind !== "postgres")
+      throw Error('database.features "shared-readonly" requires PostgreSQL');
+    if (p.database.seed !== undefined) command(p.database.seed);
+    if (
+      p.database.keepBackups !== undefined &&
+      (!Number.isInteger(p.database.keepBackups) || p.database.keepBackups < 1)
+    )
+      throw Error("database.keepBackups must be a positive integer");
   }
   for (const c of p.update ?? []) command(c);
   return p;

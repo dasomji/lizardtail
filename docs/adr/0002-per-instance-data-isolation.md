@@ -1,6 +1,6 @@
 # 0002: Per-instance data isolation
 
-Status: Accepted, implemented.
+Status: Accepted, implemented. [ADR 0004](0004-shared-readonly-main-database-with-explicit-fork.md) adds an opt-in shared read-only mode.
 
 ## Context
 

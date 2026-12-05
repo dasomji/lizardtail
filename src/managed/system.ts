@@ -1,5 +1,13 @@
 import { spawn } from "node:child_process";
-import { mkdir, readFile, writeFile, rename, access } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  writeFile,
+  rename,
+  access,
+  open,
+  rm,
+} from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import net from "node:net";
@@ -53,6 +61,37 @@ export async function atomic(file: string, value: unknown) {
   await writeFile(tmp, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
   await rename(tmp, file);
 }
+async function syncDir(dir: string) {
+  const fh = await open(dir, "r");
+  try {
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
+}
+/**
+ * Like `atomic`, but on disk before it returns: the file is fsynced before the
+ * rename and its directory after, so the write survives a crash or power loss
+ * that follows. `value === null` removes the file the same way.
+ */
+export async function durable(file: string, value: unknown) {
+  const dir = path.dirname(file);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  if (value === null) {
+    await rm(file, { force: true });
+  } else {
+    const tmp = file + "." + process.pid + ".tmp";
+    const fh = await open(tmp, "w", 0o600);
+    try {
+      await fh.writeFile(JSON.stringify(value, null, 2) + "\n");
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+    await rename(tmp, file);
+  }
+  await syncDir(dir);
+}
 export async function registry() {
   return json<Registry>(path.join(stateHome(), "registry.json"), {
     instances: {},
@@ -84,35 +123,65 @@ export async function run(
     env?: NodeJS.ProcessEnv;
     input?: string | Buffer;
     timeout?: number;
+    /** Read stdin from this file instead of `input`. */
+    stdinFile?: string;
+    /** Stream stdout bytes to this new private file (created exclusively). */
+    stdoutFile?: string;
   } = {},
 ): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, {
-      cwd: options.cwd,
-      env: options.env ?? process.env,
-      stdio: ["pipe", "pipe", "pipe"],
+  const stdin = options.stdinFile ? await open(options.stdinFile, "r") : null;
+  const stdout = options.stdoutFile
+    ? await open(options.stdoutFile, "wx", 0o600)
+    : null;
+  try {
+    return await new Promise((resolve, reject) => {
+      const child = spawn(cmd, args, {
+        cwd: options.cwd,
+        env: options.env ?? process.env,
+        stdio: [stdin ? stdin.fd : "pipe", stdout ? stdout.fd : "pipe", "pipe"],
+      });
+      // Decode once at the end: per-chunk decoding splits multi-byte UTF-8.
+      const out: Buffer[] = [],
+        err: Buffer[] = [];
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(Error(`${cmd} timed out`));
+      }, options.timeout ?? 60000);
+      child.stdout?.on("data", (b: Buffer) => out.push(b));
+      child.stderr!.on("data", (b: Buffer) => err.push(b));
+      child.stdin?.on("error", () => {});
+      child.on("error", (e) => {
+        clearTimeout(timer);
+        reject(e);
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        code === 0
+          ? resolve(Buffer.concat(out).toString("utf8"))
+          : reject(
+              Error(
+                // Redact the whole output first: truncating could cut a secret in half.
+                `${cmd} failed (${code}): ${redact(Buffer.concat(err).toString("utf8")).slice(-2000)}`,
+              ),
+            );
+      });
+      child.stdin?.end(options.input);
     });
-    let out = "",
-      err = "";
-    const timer = setTimeout(() => {
-      child.kill("SIGKILL");
-      reject(Error(`${cmd} timed out`));
-    }, options.timeout ?? 60000);
-    child.stdout.on("data", (b) => (out += b));
-    child.stderr.on("data", (b) => (err += b));
-    child.stdin.on("error", () => {});
-    child.on("error", (e) => {
-      clearTimeout(timer);
-      reject(e);
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      code === 0
-        ? resolve(out)
-        : reject(Error(`${cmd} failed (${code}): ${err.slice(-2000)}`));
-    });
-    child.stdin.end(options.input);
-  });
+  } finally {
+    await stdin?.close();
+    await stdout?.close();
+  }
+}
+const known = new Set<string>();
+/** Secrets this process must never print (shared read-only passwords). */
+export function rememberSecrets(secrets: string[]) {
+  for (const s of secrets) if (s) known.add(s);
+}
+/** Replace every occurrence of each secret (diagnostics, logs, status). */
+export function redact(text: string, secrets: string[] = []) {
+  for (const secret of [...secrets, ...known])
+    if (secret.length >= 8) text = text.split(secret).join("[redacted]");
+  return text;
 }
 export async function free(port: number): Promise<boolean> {
   const probe = (address: string): Promise<boolean> =>

@@ -12,11 +12,14 @@ import {
   registry,
   save,
   atomic,
+  durable,
   run,
   free,
   alive,
   exists,
   json,
+  redact,
+  rememberSecrets,
   withLock,
   type Plan,
 } from "./system.js";
@@ -34,10 +37,34 @@ import {
   stopResources,
   markDatabase,
   importDatabase,
-  dumpDatabase,
   rootless,
-  values,
+  databaseState,
+  databaseBacking,
+  type DatabaseState,
+  backupDatabase,
+  ensureReadonly,
+  suspendReadonly,
+  quiesceDatabase,
+  databases,
+  previousDatabases,
+  rememberPrevious,
+  forgetPrevious,
+  assertResettable,
+  createFenced,
+  dropDatabase,
+  renameDatabase,
+  copyDatabaseAcl,
+  assertAclCopyable,
+  copyDatabaseSettings,
+  applyRetention,
+  assertNotFinished,
+  sharedReadonly,
+  sharedSecrets,
+  RESET_FILE,
+  RESET_PENDING,
+  type DatabaseShape,
 } from "./resources.js";
+import { runReset, restorePrevious, type ResetOps } from "./reset.js";
 const entry = fileURLToPath(new URL("../index.js", import.meta.url));
 export function portsFromServe(status: any): number[] {
   const ports = new Set<number>();
@@ -227,6 +254,8 @@ export async function down(p: Plan) {
   }
   await stopResources(p);
 }
+/** The database mode a running instance was started with. */
+const MODE_FILE = "database-mode.json";
 export async function up(p: Plan) {
   const finished = await json<{ stage?: string }>(
     path.join(p.dir, "finish.json"),
@@ -234,9 +263,32 @@ export async function up(p: Plan) {
   );
   if (finished.stage === "cleaned")
     throw Error("Instance was finished; create a new --instance for new work");
+  if (await exists(path.join(p.dir, RESET_FILE))) throw Error(resetPending);
   if (await alive(p.unit)) {
     const rt = await json<Runtime>(path.join(p.dir, "runtime.json"));
-    if (rt.status === "ready") return;
+    if (rt.status === "ready") {
+      // A running instance keeps the database it was started with; if main's
+      // mode changed which database backs it (main's, shared, or a private
+      // copy), it must not keep serving the old URL.
+      const state = await databaseState(p);
+      const started = (
+        await json<{ database?: DatabaseState }>(
+          path.join(p.dir, MODE_FILE),
+          {},
+        )
+      ).database;
+      if (
+        started &&
+        state &&
+        databaseBacking(started) !== databaseBacking(state)
+      )
+        throw Error(
+          `${p.instance} is running with database mode "${started}", but main's manifest now gives it "${state}". Run lizardtail down and lizardtail up to switch (a private copy is created), ${state === "copy" ? 'or re-plan main with database.features "shared-readonly" to keep sharing' : "or lizardtail db fork"}`,
+        );
+      // A ready shared feature still needs main's database and a valid reader.
+      if (state === "shared-readonly") await startDatabase(p);
+      return;
+    }
     throw Error(`Instance is ${rt.status}; inspect logs before restarting`);
   }
   const d = await doctor(p);
@@ -254,17 +306,23 @@ export async function up(p: Plan) {
   try {
     await ensureServices(p);
     await startDatabase(p);
-    if (p.project.database) {
+    if ((await databaseState(p)) === "shared-readonly")
+      console.error(
+        `${p.instance}: using main's database read-only; run lizardtail db fork before migrations or writes`,
+      );
+    else if (p.project.database) {
       if (
         p.instance === "main" &&
         p.project.database.source === "import" &&
         !(await exists(path.join(p.dir, "database.ready")))
       )
         throw Error("Main requires db import before starting");
-      await action(p, p.project.database.migrate, p.project.database.cwd);
-      await markDatabase(p);
+      await migrate(p);
     }
     await startStorage(p);
+    await atomic(path.join(p.dir, MODE_FILE), {
+      database: await databaseState(p),
+    });
     const file = path.join(p.dir, "plan.json");
     await atomic(file, p);
     await atomic(path.join(p.dir, "runtime.json"), {
@@ -311,6 +369,13 @@ export async function up(p: Plan) {
 async function finish(p: Plan, pr: string) {
   if (p.instance === "main") throw Error("Cannot finish main");
   if (!/^\d+$/.test(pr)) throw Error("Use a numeric PR number");
+  const journal = path.join(p.dir, "finish.json");
+  // Terminal: a repeated finish neither re-runs nor rewrites the journal.
+  const done = await json<{ stage?: string; pr?: string }>(journal, {});
+  if (done.stage === "cleaned") {
+    console.error(`${p.instance} was already finished (${done.pr ?? "PR"})`);
+    return;
+  }
   const meta = JSON.parse(
     await run(
       "gh",
@@ -348,6 +413,7 @@ async function finish(p: Plan, pr: string) {
       x.instance === "main",
   );
   if (!main) throw Error("Register main first");
+  if (await exists(path.join(main.dir, RESET_FILE))) throw Error(resetPending);
   const mainBranch = (
     await run("git", ["branch", "--show-current"], { cwd: main.root })
   ).trim();
@@ -356,7 +422,6 @@ async function finish(p: Plan, pr: string) {
     (await run("git", ["status", "--porcelain"], { cwd: main.root })).trim()
   )
     throw Error("Main checkout must be clean and on the PR base branch");
-  const journal = path.join(p.dir, "finish.json");
   await atomic(journal, { stage: "merged", pr: meta.url, head });
   await run("git", ["fetch", "origin", meta.baseRefName], { cwd: main.root });
   const target = (
@@ -380,19 +445,10 @@ async function finish(p: Plan, pr: string) {
   await run("git", ["merge", "--ff-only", target], { cwd: main.root });
   const updated = await plan(main.root, "main");
   await startDatabase(updated);
-  if (updated.project.database?.kind === "postgres")
-    await writeFile(
-      path.join(updated.dir, `backup-${Date.now()}.sql`),
-      await dumpDatabase(updated),
-      { mode: 0o600 },
-    );
-  else if (updated.project.database)
-    await run("python3", [
-      "-c",
-      "import sqlite3,sys; s=sqlite3.connect(sys.argv[1]);d=sqlite3.connect(sys.argv[2]);s.backup(d);d.close();s.close()",
-      path.join(updated.dir, "database.sqlite"),
-      path.join(updated.dir, `backup-${Date.now()}.sqlite`),
-    ]);
+  // Update commands may change main: shared readers are disabled and drained
+  // first, and rejoin only after up() migrates and re-validates.
+  if (sharedReadonly(updated)) await suspendReadonly(updated);
+  await backupDatabase(updated);
   for (const c of updated.project.update ?? []) await action(updated, c);
   await up(updated);
   await atomic(journal, { stage: "main-ready", pr: meta.url, head, target });
@@ -409,7 +465,139 @@ async function finish(p: Plan, pr: string) {
   for (const f of ["database.ready", "storage.ready"])
     await rm(path.join(p.dir, f), { force: true });
 }
+export const forkHint = (p: Plan) =>
+  `${p.instance} uses main's database read-only (database.features "shared-readonly"); run lizardtail db fork first to create a private copy`;
+/** Give a shared read-only feature its private copy and switch DATABASE_URL to it. */
+export async function fork(p: Plan) {
+  if (p.instance === "main")
+    throw Error(
+      "Main is always writable; db fork applies to feature instances",
+    );
+  if (!p.project.database) throw Error("No database");
+  await assertNotFinished(p);
+  const state = await databaseState(p);
+  if (state === "copy")
+    throw Error(
+      'db fork requires main\'s database.features "shared-readonly"; copy-mode features already get a private copy',
+    );
+  if (state === "forked") {
+    console.error(`${p.instance} already has a private database copy`);
+    return;
+  }
+  const running = await alive(p.unit);
+  if (running) await down(p);
+  await startDatabase(p, { fork: true });
+  console.error(
+    `${p.instance}: forked main's database; DATABASE_URL now points to the private copy`,
+  );
+  if (running) await up(p);
+}
+const resetPending = RESET_PENDING;
+/** Re-enable shared readers after main changed; a failed check keeps them disabled. */
+async function revalidate(main: Plan) {
+  try {
+    await ensureReadonly(main);
+  } catch (e) {
+    console.error(
+      redact(
+        `Shared read-only access stays disabled: ${String(e)}`,
+        await sharedSecrets(),
+      ),
+    );
+  }
+}
+/**
+ * Run an instance's migrations. On a shared main: suspend the read-only login,
+ * wait for its sessions to exit, migrate, re-validate, and only then re-enable.
+ */
+async function migrate(p: Plan) {
+  const db = p.project.database!;
+  const shared = p.instance === "main" && sharedReadonly(p);
+  if (shared) await suspendReadonly(p);
+  await action(p, db.migrate, db.cwd);
+  await markDatabase(p);
+  if (shared) await revalidate(p);
+}
+/**
+ * Rebuild main from database.seed by swap-by-rename (reset.ts): main's data is
+ * kept as its previous database. `restore` puts the previous database back.
+ */
+export async function reset(p: Plan, restore = false) {
+  if (p.instance !== "main")
+    throw Error(
+      "db reset applies to main (--instance main); features fork from main",
+    );
+  const db = p.project.database;
+  if (!db) throw Error("No database");
+  if (!db.seed && !restore)
+    throw Error(
+      "db reset requires a database.seed command (after editing the manifest, run lizardtail plan --instance main)",
+    );
+  if (db.kind !== "postgres")
+    throw Error(
+      "db reset and --restore-previous support PostgreSQL main only; SQLite main has no reset (see docs/managed.md)",
+    );
+  const journal = path.join(p.dir, RESET_FILE);
+  const ops: ResetOps = {
+    load: () => json(journal, null),
+    save: (j) => durable(journal, j),
+    clear: () => durable(journal, null),
+    running: () => alive(p.unit),
+    stop: async () => {
+      if (await alive(p.unit)) await down(p);
+    },
+    start: () => up(p),
+    startDatabase: () => startDatabase(p),
+    names: (ts) => ({
+      app: "app",
+      prev: `app_prev_${ts}`,
+      reset: `app_reset_${ts}`,
+      failed: `app_failed_${ts}`,
+    }),
+    catalog: () => databases(p),
+    preflight: () => assertResettable(p),
+    previous: async () => (await previousDatabases(p))[0],
+    remember: (name, oid, acl) => rememberPrevious(p, name, oid, acl),
+    forget: (name) => forgetPrevious(p, name),
+    quiesce: () => quiesceDatabase(p),
+    backup: () => backupDatabase(p, { retention: false }),
+    create: (name, shape) => createFenced(p, name, shape as DatabaseShape),
+    drop: (name, oid) => dropDatabase(p, name, oid),
+    rename: (from, to) => renameDatabase(p, from, to),
+    copySettings: (from, to) => copyDatabaseSettings(p, from, to),
+    migrate: async () => void (await action(p, db.migrate, db.cwd)),
+    seed: async () => void (await action(p, db.seed ?? ["true"], db.cwd)),
+    mark: () => markDatabase(p),
+    copyAccess: (from, to) => copyDatabaseAcl(p, from, to),
+    assertAclCopyable: (name) => assertAclCopyable(p, name),
+    retention: async () => void (await applyRetention(p)),
+    revalidate: async () => {
+      if (sharedReadonly(p)) await revalidate(p);
+    },
+    log: (m: string) => console.error(m),
+  };
+  await (restore ? restorePrevious(ops) : runReset(ops));
+}
+/**
+ * Managed commands. Errors are redacted: the shared read-only password never
+ * appears in Lizardtail's own diagnostics (explicit exec output is the
+ * caller's and is passed through unchanged).
+ */
 export async function managed(argv: string[]): Promise<boolean> {
+  try {
+    rememberSecrets(await sharedSecrets().catch(() => []));
+    return await managedCommand(argv);
+  } catch (e) {
+    const secrets = await sharedSecrets().catch(() => []);
+    if (e instanceof Error) {
+      e.message = redact(e.message, secrets);
+      if (e.stack) e.stack = redact(e.stack, secrets);
+      throw e;
+    }
+    throw Error(redact(String(e), secrets));
+  }
+}
+async function managedCommand(argv: string[]): Promise<boolean> {
   if (argv[0] === "_managed-worker") {
     await worker(argv[1]);
     return true;
@@ -498,17 +686,18 @@ export async function managed(argv: string[]): Promise<boolean> {
         root: p.root,
         unit: p.unit,
         urls: p.origins,
+        database: await databaseState(p),
         active: await alive(p.unit),
         runtime: await json(path.join(p.dir, "runtime.json"), null),
       })),
     );
-    console.log(JSON.stringify(rows, null, 2));
+    console.log(redact(JSON.stringify(rows, null, 2), await sharedSecrets()));
     return true;
   }
   if (args[0] === "doctor") {
     const p = await current(cwd, instance).catch(() => undefined);
     const d = await doctor(p);
-    console.log(JSON.stringify(d, null, 2));
+    console.log(redact(JSON.stringify(d, null, 2), await sharedSecrets()));
     if (Object.values(d).some((x) => !x.ok)) process.exitCode = 1;
     return true;
   }
@@ -518,21 +707,28 @@ export async function managed(argv: string[]): Promise<boolean> {
   if (args[0] === "up") await up(p);
   else if (args[0] === "down") await down(p);
   else if (args[0] === "refresh") {
+    if (await exists(path.join(p.dir, RESET_FILE))) throw Error(resetPending);
     await down(p);
     await startDatabase(p);
     await startStorage(p);
+    // Same order as every main update: readers disabled and drained before
+    // update commands; up() migrates, re-validates and re-enables them.
+    if (p.instance === "main" && sharedReadonly(p)) await suspendReadonly(p);
     for (const c of p.project.update ?? []) await action(p, c);
     await up(p);
   } else if (args[0] === "logs") {
     console.log(
-      await run("journalctl", [
-        "--user",
-        "-u",
-        p.unit,
-        "-n",
-        "100",
-        "--no-pager",
-      ]),
+      redact(
+        await run("journalctl", [
+          "--user",
+          "-u",
+          p.unit,
+          "-n",
+          "100",
+          "--no-pager",
+        ]),
+        await sharedSecrets(),
+      ),
     );
     return true;
   } else if (args[0] === "finish") {
@@ -540,8 +736,11 @@ export async function managed(argv: string[]): Promise<boolean> {
     await finish(p, pr);
   } else if (args[0] === "exec") {
     if (!executable.length) throw Error("Use exec -- COMMAND ARG...");
+    await assertNotFinished(p);
+    if (await exists(path.join(p.dir, RESET_FILE))) throw Error(resetPending);
     if (
       p.project.database &&
+      (await databaseState(p)) !== "shared-readonly" &&
       !(await exists(path.join(p.dir, "database.ready")))
     )
       throw Error("Initialize the local database first");
@@ -554,18 +753,26 @@ export async function managed(argv: string[]): Promise<boolean> {
       await importDump(p, path.resolve(dumpSource));
     else if (args[1] === "import" && source)
       await importDatabase(p, path.resolve(source), sourceKey);
+    else if (args[1] === "fork") await fork(p);
+    else if (args[1] === "reset")
+      await reset(p, args.includes("--restore-previous"));
     else if (args[1] === "migrate") {
-      await startDatabase(p);
       if (!p.project.database) throw Error("No database");
+      if ((await databaseState(p)) === "shared-readonly")
+        throw Error(forkHint(p));
+      await startDatabase(p);
       if (
         p.instance === "main" &&
         p.project.database.source === "import" &&
         !(await exists(path.join(p.dir, "database.ready")))
       )
         throw Error("Import main before migrating");
-      await action(p, p.project.database.migrate, p.project.database.cwd);
-      await markDatabase(p);
-    } else throw Error("Use db import --source-env-file FILE or db migrate");
+      if (await exists(path.join(p.dir, RESET_FILE))) throw Error(resetPending);
+      await migrate(p);
+    } else
+      throw Error(
+        "Use db import --source-env-file FILE, db migrate, db fork or db reset --instance main",
+      );
   }
   console.log(
     JSON.stringify(
@@ -575,6 +782,7 @@ export async function managed(argv: string[]): Promise<boolean> {
         root: p.root,
         ports: p.ports,
         urls: p.origins,
+        database: await databaseState(p),
         unit: p.unit,
         services: Object.entries(p.names).map(([endpoint, name]) => ({
           endpoint,
