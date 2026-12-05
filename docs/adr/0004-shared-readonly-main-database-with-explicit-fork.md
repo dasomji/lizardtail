@@ -33,6 +33,9 @@ The host is single-user. These residual risks are accepted on that basis:
   Lizardtail never points a client at them, and the shared login's hba rules
   allow only `app`.
 - Explicit `lizardtail exec` output is the caller's own and is not redacted.
+- Grant options and delegated grantor chains on main's database are not
+  supported by `db reset`; it refuses to start while any exist (see
+  [delegated database grants](../out-of-scope/delegated-database-grants-in-reset.md)).
 
 ## Decision
 
@@ -50,15 +53,18 @@ main's `app` database on main's existing loopback port, using the login role
   `postgres`.
 - A marked `pg_hba.conf` block allows the role only into `app` (SCRAM) and
   rejects it everywhere else. The file is written next to the live one and
-  renamed into place (the previous version stays as `.lizardtail.prev`). After
-  the reload, `pg_hba_file_rules` must show no errors and Lizardtail's three
+  renamed into place (the previous version stays as `.lizardtail.prev`). When
+  the block is new or changed (opting in), main's server is restarted once, so
+  the loaded policy is exactly the file rather than whatever a reload accepted;
+  an unchanged file is only reloaded. Then `pg_hba_file_rules` must show no
+  errors and Lizardtail's three
   rules first (in rule order across include files on PostgreSQL 16+). Real
   connections then probe the loaded policy while the role is still `NOLOGIN`:
   into `app` the server must get as far as authenticating and refuse with "not
   permitted to log in" (the allow rule and SCRAM matched), into `postgres` it
   must refuse with "pg_hba.conf rejects connection". Any failure first disables
-  the login and drains its sessions, then restores the previous file and
-  reloads.
+  the login and drains its sessions, then restores the previous file (only if
+  this run replaced it) and reloads.
 - Default `PUBLIC` privileges that would let it persist something (`TEMPORARY`
   on `app`, `EXECUTE` on the large-object creators and on `SECURITY DEFINER`
   routines) are revoked from `PUBLIC` and granted back only to the
@@ -85,41 +91,51 @@ if it was running. The feature's own `database.ready` marks the fork; finished
 features never provision again. `db migrate` on an unforked feature fails with a
 hint to fork; `up` skips migrations.
 
-`lizardtail db reset --instance main` swaps databases by rename and never
-destroys main's data (`src/managed/reset.ts`). `reset.json` records the start
-time `<ts>`, the OID, owner, encoding and locale of `app`, and whether main's
-preview was running. Then:
+`lizardtail db reset --instance main` (PostgreSQL main only) swaps databases
+by rename and never destroys main's data (`src/managed/reset.ts`). Before
+anything changes it refuses grant options or grants made by another role on
+`app` and list settings that pg_dump's rules cannot parse. `reset.json` is
+written durably (file and directory fsynced) before every step that destroys
+or exposes something; it records the start time `<ts>`, the OID, owner,
+encoding and locale of `app`, and whether main's preview was running. Then:
 
 1. `prepared`: stop main's preview, disable the shared login and wait until no
    session on `app` or of the reader remains. Dump `app` to an extra
    `backup-<ms>.sql` (plain and importable; cheap insurance, not what protects
-   the data). `CREATE DATABASE app_reset_<ts>` from `template0` with the
-   original owner, encoding and locale and connections disallowed; revoke
-   `CONNECT` from `PUBLIC` and from the owner, verify no non-superuser can
-   connect, then allow connections. A failure drops only `app_reset_<ts>`
-   (checked by OID), removes the journal and restarts main: nothing changed.
-2. `created`: `ALTER DATABASE app RENAME TO app_prev_<ts>`, then
-   `app_reset_<ts>` to `app`. Each rename terminates sessions on its source and
-   retries while one reconnects.
-3. `swapped` → `migrating`: migrate and seed as the superuser into the new
-   `app`. If either fails the journal stays at `migrating`; a rerun drops that
-   new `app` (only if its OID is the one this reset created), creates a fresh
-   fenced database and swaps it in again.
-4. `seeded`: give `app` the previous database's ACL (every entry replayed by its
-   original grantor, then compared exactly) and its database-level settings
-   (`ALTER DATABASE … SET`, `ALTER ROLE … IN DATABASE … SET`).
+   the data). Journal the attempt's name, `app_reset_<ts>_<attempt>`, then
+   `CREATE DATABASE` it from `template0` with the original owner, encoding and
+   locale and connections disallowed; revoke `CONNECT` from `PUBLIC` and the
+   owner, verify no non-superuser can connect, allow connections, and journal
+   its OID. While it is still fenced, give it the original's database-level
+   settings (`ALTER DATABASE … SET`, `ALTER ROLE … IN DATABASE … SET`), written
+   as pg_dump writes them: scalar values as string literals, list settings
+   split by pg_dump's `SplitGUCList` rules. A failure drops only that database
+   (journaled OID and name), removes the journal and restarts main.
+2. `created`: record `app_prev_<ts>` in the ledger (`previous.json` in main's
+   state directory), rename `app` to it, then rename the new database to
+   `app`. Each rename attempt is its own session, so it sees sessions fresh,
+   terminates those on its source and retries while one reconnects.
+3. `swapped` → `migrating`: migrate and seed as the superuser into the new,
+   still fenced `app`. If either fails the journal stays at `migrating`; a
+   rerun drops that new `app` (its journaled OID; it was never reachable) and
+   swaps in a fresh database under the next attempt's name.
+4. `seeded` → `exposing`: `exposing` is journaled before the previous
+   database's ACL is replayed (as the superuser, so every grant is recorded as
+   the owner's, then compared exactly). From here the new database may have
+   been reachable and is never dropped.
 5. `unfenced`: re-validate and re-enable shared readers, remove the journal,
    apply retention and restart the preview. A rerun from here only cleans up.
 
-Recovery reads `pg_database` (which of `app`, `app_reset_<ts>` and
-`app_prev_<ts>` exist, and their OIDs) plus the journal phase, so a crash between
-any two statements resumes. A rerun only ever drops `app_reset_<ts>` or an `app`
-whose OID this reset created. `db reset --restore-previous` aborts a pending
-reset (drops this reset's own database and renames `app_prev_<ts>` back) or,
-after a completed one, swaps the newest previous database back in and keeps
-the current one as a newer `app_prev_<ts>`; that swap is journaled too and
-drops nothing. SQLite main does the same with files: `database.sqlite`,
-`backup-<ts>.sqlite` (the previous database) and `reset-<ts>.sqlite`, by inode.
+Recovery reads `pg_database` by OID plus the journal phase, so a crash between
+any two statements resumes. A database is dropped only if this reset created
+it, its current OID equals the journaled OID under the same name, and it was
+never reachable. A database whose OID was not journaled before a crash (the
+window between `CREATE` and the journal write) is left alone and reported; the
+next attempt uses a new name. `db reset --restore-previous` aborts a pending
+reset before `seeded` (drops this reset's own database, renames the original
+back). From `seeded` on, and after a completed reset, it swaps the original
+(or newest previous database) back in and keeps the replacement as a newer
+`app_prev_<ts>`; that swap is journaled too and drops nothing.
 
 Migrate and seed run after the swap, not before: the only way to aim them at a
 database is `DATABASE_URL`, and a project that reads its database name from
@@ -139,7 +155,9 @@ accepted, the bytes are kept). Every dump Lizardtail writes is plain
 each 64 KiB pipe chunk separately, corrupting multi-byte characters that
 crossed a boundary. Retention is opt-in through `database.keepBackups`: it
 keeps the newest N backup files and, separately, the newest N previous
-databases. Without it everything is kept, and `import.sql` is never pruned.
+databases recorded in the ledger with the same name and OID. A database merely
+named like `app_prev_<ts>` is never pruned. Without the option everything is
+kept, and `import.sql` is never pruned.
 
 ## Consequences
 
@@ -148,14 +166,20 @@ main's later migrations. A feature with migrations, or any flow that writes (a
 login that stores a session, uploads that record rows), needs a fork before it
 works. Main's `down`, `refresh`, `finish`, migrations or `reset` interrupt shared
 sessions; a feature's `up`, `exec` or `refresh` starts main's database again and
-repairs the reader. When main switches back to `copy`, its next update suspends
-the previously managed reader. In
+repairs the reader. Opting in restarts main's server once. When main switches
+back to `copy`, starting main's database (before any update action in `up`,
+`refresh`, `finish` or `db migrate`) disables the previously managed reader,
+and `up` of a feature still running on the shared URL fails with a hint to
+restart it (a private copy is created) or re-plan main. In
 main, non-superuser roles created after the last validation do not inherit the
 moved `PUBLIC` privileges. Table, column, `MAINTAIN` or sequence write grants to
 `PUBLIC` are not rewritten: they make Lizardtail refuse shared access until
 revoked. Each reset keeps a full copy of main as a previous database, so disk
 use grows with every reset until `keepBackups` is set. Objects outside `app`
-(roles, other databases) are not part of a reset. A crash after the reset
+(roles, other databases) are not part of a reset. Feature copies and forks are
+plain dumps of `app` and, as in copy mode before, do not carry database-level
+settings; a migration that depends on main's `ALTER DATABASE … SET` fails on a
+fork. A crash after the reset
 journal is removed leaves main's preview stopped until
 `lizardtail up --instance main`. Reverting this feature does not undo the
 hba block or the privileges moved off `PUBLIC` in an opted-in main.
@@ -182,6 +206,15 @@ hba block or the privileges moved off `PUBLIC` in an opted-in main.
   restore. The throwaway cluster and the ACL trailer went with it.
 - Migrating and seeding the new database under its temporary name before the
   swap: see the decision above.
+- Replaying each ACL entry as its original grantor (`SET ROLE`, several
+  passes for grantor chains): exact for delegated grants, but the extra
+  machinery buys nothing on a single-user dev host. Such ACLs are refused.
+- Copying database settings after migrate and seed, or by executing the
+  stored `name=value` text: migrations may depend on them (`search_path`), and
+  re-parsing the stored text turns a literal `default` into `RESET`.
+- SQLite main reset (files and inodes instead of databases and OIDs): no
+  project needs it yet; it can return as its own ticket. `db reset` refuses
+  SQLite main.
 - `ALLOW_CONNECTIONS false` on the live `app` during a reset: it also blocks the
   superuser that migrates and seeds. It is used only on the new database
   between `CREATE` and the `CONNECT` revocation.

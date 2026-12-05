@@ -190,6 +190,8 @@ try {
     `CREATE TABLE IF NOT EXISTS sample (id serial PRIMARY KEY, value text, note text);
 CREATE OR REPLACE FUNCTION bump() RETURNS void LANGUAGE sql SECURITY DEFINER
   AS $$ INSERT INTO sample (value) VALUES ('definer') $$;
+CREATE SCHEMA IF NOT EXISTS "Odd Schema";
+CREATE OR REPLACE FUNCTION "Odd Schema".odd_tag() RETURNS text LANGUAGE sql AS $$ SELECT 'odd' $$;
 `,
   );
   await writeFile(
@@ -261,10 +263,12 @@ CREATE OR REPLACE FUNCTION bump() RETURNS void LANGUAGE sql SECURITY DEFINER
     "INSERT INTO sample (value, note) SELECT 'main-data', repeat('€😀é', g) FROM generate_series(1, 400) g",
   );
   const mainSum = await checksum(mainUrl);
-  // Database-level setting and a direct CONNECT grant: backups keep both, the
-  // reset fence revokes the grant and lifting it restores the exact ACL.
+  // Database-level settings (a list search_path that a later migration
+  // depends on, a per-role value that is the word default) and grants,
+  // including a delegated one a reset must refuse to carry over.
   await query(withDb(mainUrl, "postgres"), [
     "ALTER DATABASE app SET work_mem = '8MB'",
+    `ALTER DATABASE app SET search_path = "$user", public, "Odd Schema"`,
     "CREATE ROLE smoke_app LOGIN PASSWORD 'smoke-app-password'",
     "CREATE ROLE smoke_delegate LOGIN PASSWORD 'smoke-delegate-password'",
     // A delegated grant: smoke_delegate's CONNECT is granted by smoke_app.
@@ -272,6 +276,7 @@ CREATE OR REPLACE FUNCTION bump() RETURNS void LANGUAGE sql SECURITY DEFINER
     "SET ROLE smoke_app",
     "GRANT CONNECT ON DATABASE app TO smoke_delegate",
     "RESET ROLE",
+    "ALTER ROLE smoke_app IN DATABASE app SET application_name = 'default'",
   ]);
   const appUrl = (() => {
     const x = new URL(mainUrl);
@@ -288,7 +293,27 @@ CREATE OR REPLACE FUNCTION bump() RETURNS void LANGUAGE sql SECURITY DEFINER
   // Unforked feature: up/exec/refresh against main through the read-only login.
   instances.push([feature, "feature"]);
   const featurePlan = await planOf(feature, "feature");
+  const bootTime = async () =>
+    (
+      await rows(
+        withDb(mainUrl, "postgres"),
+        "SELECT pg_postmaster_start_time()",
+      )
+    )[0];
   const started = await ok(feature, "feature", "up");
+  // Opting in restarted main's server after Lizardtail wrote its hba block,
+  // so the loaded policy is the file; later validations with an unchanged
+  // file only reload.
+  assert.deepEqual(
+    await rows(
+      withDb(mainUrl, "postgres"),
+      "SELECT pg_postmaster_start_time() > (pg_stat_file(current_setting('hba_file'))).modification",
+    ),
+    ["t"],
+  );
+  const bootOptedIn = await bootTime();
+  await ok(feature, "feature", "exec", "--", "true");
+  assert.equal(await bootTime(), bootOptedIn);
   assert.match(started.stderr, /read-only; run lizardtail db fork/);
   assert.equal(JSON.parse(started.stdout).database, "shared-readonly");
   const sharedUrl = await url(feature, "feature");
@@ -466,15 +491,40 @@ CREATE TABLE IF NOT EXISTS later (v text);
   for (const n of [1, 2, 3])
     await writeFile(path.join(mainPlan.dir, `backup-${n}.sql`), "old");
   await writeFile(path.join(mainPlan.dir, "import.sql"), "kept");
+  // A migration that resolves odd_tag() only through main's database-level
+  // search_path: a reset must give the new database its settings before
+  // migrate. (Added after the fork: clones do not carry database settings.)
+  await appendFile(
+    migrations,
+    `CREATE OR REPLACE FUNCTION odd_probe() RETURNS text LANGUAGE sql AS $$ SELECT odd_tag() $$;
+`,
+  );
+  await ok(main, "main", "db", "migrate");
+  assert.deepEqual(await rows(mainUrl, "SELECT odd_probe()"), ["odd"]);
+
+  // A delegated grant (grant option, another grantor) cannot be carried over
+  // exactly: the reset refuses before changing anything.
+  assert.match(await aclOf(mainUrl, "app"), /smoke_app>smoke_delegate:CONNECT/);
+  await fails(
+    /grant options or grants made by a role other than its owner .*smoke_delegate/,
+    main,
+    "main",
+    "db",
+    "reset",
+  );
+  await assert.rejects(readFile(path.join(mainPlan.dir, "reset.json")));
+  assert.deepEqual(await lizardtailDatabases(mainUrl), []);
   await query(withDb(mainUrl, "postgres"), [
-    `ALTER DATABASE app SET search_path = "$user", public, "Odd Schema"`,
-    "ALTER ROLE smoke_app IN DATABASE app SET application_name = 'smoke app; x'",
+    "REVOKE GRANT OPTION FOR CONNECT ON DATABASE app FROM smoke_app CASCADE",
+    "GRANT CONNECT ON DATABASE app TO smoke_delegate",
   ]);
   const aclBefore = await aclOf(mainUrl, "app");
   const settingsBefore = await settingsOf(mainUrl, "app");
   assert.match(settingsBefore, /work_mem=8MB/);
-  assert.match(settingsBefore, /smoke_app:.*application_name/);
-  assert.match(aclBefore, /smoke_app>smoke_delegate:CONNECT/);
+  assert.match(settingsBefore, /search_path=.*\$user.*public.*Odd Schema/);
+  assert.match(settingsBefore, /smoke_app:\{application_name=default\}/);
+  assert.match(aclBefore, /postgres>smoke_delegate:CONNECT/);
+  assert.doesNotMatch(aclBefore, /\*/);
   assert.match(aclBefore, /postgres>lizardtail_readonly:CONNECT/); // direct grant
   const delegateUrl = (() => {
     const x = new URL(appUrl);
@@ -502,7 +552,7 @@ CREATE TABLE IF NOT EXISTS later (v text);
   // The original is untouched under its new name: data and exact ACL.
   assert.equal(await checksum(withDb(mainUrl, prevName)), mainSum);
   assert.equal(await aclOf(mainUrl, prevName), aclBefore);
-  // The new app is fenced: the shared login, a direct and a delegated grant.
+  // The new app is fenced: the shared login and direct grants.
   await denied(readerUrl, "SELECT 1", "28000");
   await denied(appUrl, "SELECT 1", "42501");
   await denied(delegateUrl, "SELECT 1", "42501");
@@ -535,10 +585,10 @@ CREATE TABLE IF NOT EXISTS later (v text);
   );
   // Crash between the two renames: no app, the fresh database still under
   // its reset name. The rerun swaps it in, and seed fails again.
-  const freshName = `app_reset_${pending.ts}`;
+  assert.equal(pending.resetName, `app_reset_${pending.ts}_1`);
   await query(
     withDb(mainUrl, "postgres"),
-    `ALTER DATABASE app RENAME TO ${freshName}`,
+    `ALTER DATABASE app RENAME TO ${pending.resetName}`,
   );
   await writeFile(
     path.join(mainPlan.dir, "reset.json"),
@@ -559,11 +609,20 @@ CREATE TABLE IF NOT EXISTS later (v text);
   assert.deepEqual(await rows(readerUrl, values_), ["main-data"]);
 
   // A successful reset: fresh app, original kept as the previous database
-  // with its ACL, the delegated grant replayed by its original grantor.
+  // (recorded in the ledger) with its ACL and settings. The settings were in
+  // place before migrate: a migration resolves odd_tag() through search_path.
   await rm(failSeed);
   await ok(main, "main", "db", "reset");
   const [previous] = await lizardtailDatabases(mainUrl);
   assert.match(previous, /^app_prev_\d+$/);
+  assert.deepEqual(await rows(mainUrl, "SELECT odd_probe()"), ["odd"]);
+  const ledger = JSON.parse(
+    await readFile(path.join(mainPlan.dir, "previous.json"), "utf8"),
+  ).databases;
+  assert.deepEqual(
+    ledger.map((e) => e.name),
+    [previous],
+  );
   assert.equal(await checksum(withDb(mainUrl, previous)), mainSum);
   assert.deepEqual(await rows(mainUrl, values_), ["seeded"]);
   assert.equal(await aclOf(mainUrl, "app"), aclBefore);
@@ -643,6 +702,50 @@ CREATE TABLE IF NOT EXISTS later (v text);
     mainSum,
   );
 
+  // Main switched to copy mode: starting main's database retires the reader
+  // before any update, and a running shared feature refuses to keep serving
+  // the old shared URL.
+  const canLogin = async () =>
+    (
+      await rows(
+        withDb(mainUrl, "postgres"),
+        "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'lizardtail_readonly'",
+      )
+    )[0];
+  assert.equal(await canLogin(), "t");
+  const manifestFile = path.join(main, "lizardtail.project.json");
+  const sharedManifest = JSON.parse(await readFile(manifestFile, "utf8"));
+  await ok(main, "main", "down");
+  await writeFile(
+    manifestFile,
+    JSON.stringify({
+      ...sharedManifest,
+      database: { ...sharedManifest.database, features: "copy" },
+    }),
+  );
+  await ok(main, "main", "plan");
+  try {
+    await ok(main, "main", "db", "migrate");
+    assert.equal(await canLogin(), "f");
+    await fails(
+      /running with database mode "shared-readonly", but main's manifest now gives it "copy"\. Run lizardtail down and lizardtail up/,
+      reader,
+      "reader",
+      "up",
+    );
+  } finally {
+    git(main, "checkout", "--", "lizardtail.project.json");
+  }
+  await ok(main, "main", "plan");
+  await ok(main, "main", "up");
+  assert.equal(await canLogin(), "t");
+  await ok(reader, "reader", "up");
+  assert.deepEqual(await rows(readerUrl, values_), ["seeded"]);
+
+  // Retention trusts only the ledger: a database merely named like a
+  // previous database is never pruned.
+  await query(withDb(mainUrl, "postgres"), "CREATE DATABASE app_prev_1");
+
   // Finishing an unforked feature: main updated and backed up, nothing to drop.
   git(main, "worktree", "add", "-b", "integrate", merger);
   const merged = async (branch, number) => {
@@ -676,8 +779,15 @@ CREATE TABLE IF NOT EXISTS later (v text);
     await restored(mainPlan, mainUrl, path.join(mainPlan.dir, afterFinish[0])),
     await checksum(mainUrl),
   );
-  // Retention (keepBackups: 1) also keeps just one previous database.
-  assert.equal((await lizardtailDatabases(mainUrl)).length, 1);
+  // Retention (keepBackups: 1) also keeps just one ledger-tracked previous
+  // database, and leaves the untracked app_prev_1 alone.
+  const remaining = await lizardtailDatabases(mainUrl);
+  assert.equal(remaining.length, 2);
+  assert.equal(remaining[0], "app_prev_1");
+  await query(
+    withDb(mainUrl, "postgres"),
+    "DROP DATABASE app_prev_1 WITH (FORCE)",
+  );
   assert.notEqual((await lt(reader, "reader", "up")).code, 0);
   // Finish is terminal: a repeat returns early without rewriting the journal.
   const finishJournal = await readFile(
@@ -712,35 +822,8 @@ CREATE TABLE IF NOT EXISTS later (v text);
   await fails(/finished/, feature, "feature", "db", "fork");
   await fails(/finished/, feature, "feature", "exec", "--", "true");
 
-  // Main switched back to copy mode: its next update leaves the login it
-  // managed before disabled.
-  const canLogin = async () =>
-    (
-      await rows(
-        withDb(mainUrl, "postgres"),
-        "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'lizardtail_readonly'",
-      )
-    )[0];
-  assert.equal(await canLogin(), "t");
-  const manifestFile = path.join(main, "lizardtail.project.json");
-  const sharedManifest = JSON.parse(await readFile(manifestFile, "utf8"));
-  await ok(main, "main", "down");
-  await writeFile(
-    manifestFile,
-    JSON.stringify({
-      ...sharedManifest,
-      database: { ...sharedManifest.database, features: "copy" },
-    }),
-  );
-  await ok(main, "main", "plan");
-  try {
-    await ok(main, "main", "db", "migrate");
-    assert.equal(await canLogin(), "f");
-  } finally {
-    git(main, "checkout", "--", "lizardtail.project.json");
-  }
   console.log(
-    "PASS: shared read-only access enforced by privilege (routines, large objects, temp, column and MAINTAIN grants, pg_authid, other databases, hba errors; no plaintext in server or service logs), main refresh drains readers, fork with exact non-ASCII clone, swap-by-rename reset (original kept intact with its ACL; fenced new app incl. direct and delegated grants; failed seed, mid-swap and post-unfence crashes recover; abort and completed --restore-previous; delegated ACL replayed by its grantor, database and per-role settings carried over; extra dump restores like an import), up repairs a running feature's reader, copy-mode main retires it, opt-in retention of backups and previous databases, unforked, forked and repeated finish",
+    "PASS: shared read-only access enforced by privilege (routines, large objects, temp, column and MAINTAIN grants, pg_authid, other databases, hba errors; no plaintext in server or service logs), main refresh drains readers, fork with exact non-ASCII clone, opt-in restarts main once for hba, swap-by-rename reset (delegated grants refused up front; original kept intact with its ACL; fenced new app incl. direct grants; settings incl. a 'default' value and a search_path a migration needs carried over before migrate; failed seed, mid-swap and post-unfence crashes recover; abort and completed --restore-previous; extra dump restores like an import), up repairs a running feature's reader, copy-mode main retires it and a running shared feature refuses the stale URL, ledger-only retention of backups and previous databases, unforked, forked and repeated finish",
   );
 } catch (error) {
   journeyError = error;

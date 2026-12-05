@@ -102,18 +102,22 @@ The runner builds this checkout's `dist` and invokes, in order:
    login; the password never appears in the statement log, `lizardtail logs` or
    the service journal. Refreshing main ends a reader's session and its update
    command asserts no reader is enabled or connected. `db migrate` asks for a
-   fork; `db fork` restarts the feature on an exact non-ASCII copy. A `db reset`
-   whose seed fails keeps the original as `app_prev_<ts>` with its exact data,
-   ACL and settings, fences the new `app` against the reader, a direct and a
-   delegated grant, and refuses `exec`, `refresh`, `up` and both `db import`
-   variants; a crash between the two renames resumes; `--restore-previous`
-   aborts it exactly. A successful reset replays the delegated grant by its
-   grantor and carries database and per-role settings, its extra dump restores
-   like an import, `keepBackups` limits both files and previous databases, a
-   journal left at `unfenced` resumes without dropping or renaming, and
-   `--restore-previous` after completion swaps back and forth. `up` of a
-   running shared feature repairs a reader whose password was changed, and a
-   main switched back to `copy` disables the login on its next migrate. Unforked and forked features finish, a repeated
+   fork; `db fork` restarts the feature on an exact non-ASCII copy. Opting in
+   restarted main's server after the hba block was written; a later validation
+   only reloads. `db reset` refuses a delegated grant before changing anything.
+   A reset whose seed fails keeps the original as `app_prev_<ts>` with its exact
+   data, ACL and settings, fences the new `app` against the reader and direct
+   grants, and refuses `exec`, `refresh`, `up` and both `db import` variants; a
+   crash between the two renames resumes; `--restore-previous` aborts it
+   exactly. A successful reset carries database and per-role settings (a
+   `'default'` value and a `search_path` a migration needs) before migrate,
+   records the previous database in the ledger, its extra dump restores like an
+   import, a journal left at `unfenced` resumes without dropping or renaming,
+   and `--restore-previous` after completion swaps back and forth. `up` of a
+   running shared feature repairs a reader whose password was changed. Main
+   switched to `copy` disables the login on its next database start, and a
+   running shared feature's `up` refuses the stale URL. Retention keeps one
+   ledger-tracked previous database and leaves an untracked `app_prev_1`. Unforked and forked features finish, a repeated
    finish leaves its journal unchanged and a finished feature cannot fork.
 
 Fixtures use temporary state/host config outside the checkout, exposure `none`

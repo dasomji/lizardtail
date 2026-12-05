@@ -30,6 +30,7 @@ export const HBA_END = `# END ${role}`;
  * Shell script (argument $1: hba_file) that replaces Lizardtail's block
  * atomically: the new file is written next to the live one (same owner and
  * mode) and renamed into place; the previous version stays as `.lizardtail.prev`.
+ * It prints `changed` or `unchanged`; an unchanged file is left untouched.
  */
 export const HBA_SCRIPT = `set -eu
 f="$1"
@@ -38,8 +39,10 @@ trap 'rm -f "$tmp"' EXIT
 cp -p "$f" "$tmp"
 { printf '%s\\n' '${HBA_BEGIN}' ${HBA_RULES.map((r) => `'${r}'`).join(" ")} '${HBA_END}'
   sed '/^# BEGIN ${role} /,/^# END ${role}$/d' "$f"; } > "$tmp"
+if cmp -s "$tmp" "$f"; then echo unchanged; exit 0; fi
 cp -p "$f" "$f.lizardtail.prev"
-mv -f "$tmp" "$f"`;
+mv -f "$tmp" "$f"
+echo changed`;
 /** Put the previous hba_file back (argument $1: hba_file), again by rename. */
 export const HBA_RESTORE_SCRIPT = `set -eu
 f="$1"

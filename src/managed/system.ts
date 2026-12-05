@@ -6,6 +6,7 @@ import {
   rename,
   access,
   open,
+  rm,
 } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
@@ -59,6 +60,37 @@ export async function atomic(file: string, value: unknown) {
   const tmp = file + "." + process.pid + ".tmp";
   await writeFile(tmp, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
   await rename(tmp, file);
+}
+async function syncDir(dir: string) {
+  const fh = await open(dir, "r");
+  try {
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
+}
+/**
+ * Like `atomic`, but on disk before it returns: the file is fsynced before the
+ * rename and its directory after, so the write survives a crash or power loss
+ * that follows. `value === null` removes the file the same way.
+ */
+export async function durable(file: string, value: unknown) {
+  const dir = path.dirname(file);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  if (value === null) {
+    await rm(file, { force: true });
+  } else {
+    const tmp = file + "." + process.pid + ".tmp";
+    const fh = await open(tmp, "w", 0o600);
+    try {
+      await fh.writeFile(JSON.stringify(value, null, 2) + "\n");
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+    await rename(tmp, file);
+  }
+  await syncDir(dir);
 }
 export async function registry() {
   return json<Registry>(path.join(stateHome(), "registry.json"), {

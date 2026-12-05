@@ -19,11 +19,13 @@
   behaves like a copy-mode feature.
 - **Main reset**: `lizardtail db reset --instance main`; creates a fenced empty
   database, swaps it in for `app` by rename, migrates and runs `database.seed`.
-  Its journal `reset.json` marks a **pending reset** and records the phase
-  (`prepared`, `created`, `swapped`, `migrating`, `seeded`, `unfenced`) a rerun
-  resumes from. `--restore-previous` aborts it or undoes a completed one.
-- **Previous database**: `app_prev_<ts>` (SQLite: `backup-<ts>.sqlite`), main's
-  database as it was before a reset or a restore swap; the reset's real backup.
+  PostgreSQL only. Its journal `reset.json` marks a **pending reset** and
+  records the phase (`prepared`, `created`, `swapped`, `migrating`, `seeded`,
+  `exposing`, `unfenced`) a rerun resumes from. `--restore-previous` aborts it
+  before `seeded` and swaps back from then on.
+- **Previous database**: `app_prev_<ts>`, main's database as it was before a
+  reset or a restore swap; the reset's real backup. Recorded with its OID in
+  the **ledger** `previous.json`; retention prunes only ledger entries.
 - **Fence**: the new database during a main reset accepts no non-superuser
   connections (`CONNECT` revoked from `PUBLIC` and the owner, the read-only
   login disabled) until it gets the previous database's ACL.

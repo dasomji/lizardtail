@@ -20,6 +20,7 @@ import {
   run,
   json,
   atomic,
+  durable,
   exists,
   registry,
   rememberSecrets,
@@ -242,6 +243,24 @@ export async function startDatabase(p: Plan, options: { fork?: boolean } = {}) {
     POSTGRES_PASSWORD: c.password,
     POSTGRES_DB: "app",
   });
+  await waitReady(p);
+  // Main left shared mode: retire the reader before anything updates main.
+  if (p.instance === "main") await retireReadonly(p);
+  if (!(await exists(readyFile)) && p.instance !== "main") {
+    const main = await mainPlan(p);
+    await assertMainReady(main);
+    await startDatabase(main);
+    const clone = path.join(p.dir, `clone-${Date.now()}.sql`);
+    await dumpToFile(main, clone);
+    try {
+      await restoreFile(p, clone);
+    } finally {
+      await rm(clone, { force: true });
+    }
+    await atomic(readyFile, { at: new Date().toISOString(), source: main.id });
+  }
+}
+async function waitReady(p: Plan) {
   for (let i = 0; ; i++) {
     try {
       await docker(p, [
@@ -256,24 +275,11 @@ export async function startDatabase(p: Plan, options: { fork?: boolean } = {}) {
         "-d",
         "app",
       ]);
-      break;
+      return;
     } catch (e) {
-      if (i === 59) throw e;
+      if (i === 119) throw e;
       await new Promise((r) => setTimeout(r, 500));
     }
-  }
-  if (!(await exists(readyFile)) && p.instance !== "main") {
-    const main = await mainPlan(p);
-    await assertMainReady(main);
-    await startDatabase(main);
-    const clone = path.join(p.dir, `clone-${Date.now()}.sql`);
-    await dumpToFile(main, clone);
-    try {
-      await restoreFile(p, clone);
-    } finally {
-      await rm(clone, { force: true });
-    }
-    await atomic(readyFile, { at: new Date().toISOString(), source: main.id });
   }
 }
 export const RESET_FILE = "reset.json";
@@ -476,8 +482,10 @@ export async function importDump(p: Plan, file: string) {
   if (await exists(path.join(p.dir, RESET_FILE))) throw Error(RESET_PENDING);
   if (await exists(path.join(p.dir, "database.ready")))
     throw Error("Main already initialized; refusing replacement");
-  await assertCompleteDump(file).catch(() => {
-    throw Error("Expected a complete plain SQL pg_dump file");
+  await assertCompleteDump(file).catch((e) => {
+    throw Error(
+      `Expected a complete plain SQL pg_dump file: ${e instanceof Error ? e.message : String(e)}`,
+    );
   });
   await startDatabase(p);
   const copy = path.join(p.dir, "import.sql");
@@ -543,8 +551,9 @@ export async function psql(p: Plan, sql: string, database = "app") {
 }
 const container = (p: Plan) => name(p, "db");
 /**
- * Replace Lizardtail's pg_hba block atomically and reload. Returns a function
- * that puts the previous file back; callers drain shared sessions before using it.
+ * Replace Lizardtail's pg_hba block atomically. Returns whether the file
+ * changed and a function that puts the previous file back and reloads;
+ * callers drain shared sessions before using it.
  */
 async function applyHba(main: Plan) {
   const hba = (await psql(main, "SHOW hba_file", "postgres")).trim();
@@ -560,11 +569,24 @@ async function applyHba(main: Plan) {
       "sh",
       hba,
     ]);
-  await script(HBA_SCRIPT);
-  return async () => {
-    await script(HBA_RESTORE_SCRIPT);
-    await psql(main, "SELECT pg_reload_conf()", "postgres");
+  const changed = (await script(HBA_SCRIPT)).trim() === "changed";
+  return {
+    changed,
+    // Only a file this call replaced is put back; an unchanged one stays.
+    restore: async () => {
+      if (!changed) return;
+      await script(HBA_RESTORE_SCRIPT);
+      await psql(main, "SELECT pg_reload_conf()", "postgres");
+    },
   };
+}
+/**
+ * Restart main's PostgreSQL (the image stops it with a fast shutdown), so the
+ * loaded hba policy is exactly the file, not whatever a reload accepted.
+ */
+async function restartDatabase(main: Plan) {
+  await docker(main, ["restart", "-t", "60", container(main)]);
+  await waitReady(main);
 }
 // Connects as the read-only login over TCP inside main's container; the
 // password travels on stdin, never in arguments or the environment of docker.
@@ -598,7 +620,8 @@ async function probeReadonly(main: Plan, password: string) {
 }
 /**
  * Create or re-validate main's read-only login and enable it only after every
- * check passed: the hba rules as parsed, the privilege contract (one
+ * check passed: the hba rules as parsed (after a server restart when the
+ * block is new or changed), the privilege contract (one
  * transaction, still NOLOGIN), real connections against the loaded policy,
  * and the contract again in the transaction that finally sets LOGIN. The
  * password stays in main's private state; the server only receives a SCRAM
@@ -613,8 +636,12 @@ export async function ensureReadonly(main: Plan) {
   await psql(main, SUSPEND_SQL, "postgres");
   let restoreHba: (() => Promise<void>) | undefined;
   try {
-    restoreHba = await applyHba(main);
-    await psql(main, "SELECT pg_reload_conf()", "postgres");
+    const hba = await applyHba(main);
+    restoreHba = hba.restore;
+    // Opting in (a new or changed block) restarts main's server once, so the
+    // loaded policy equals the file; an unchanged file only needs a reload.
+    if (hba.changed) await restartDatabase(main);
+    else await psql(main, "SELECT pg_reload_conf()", "postgres");
     await psql(main, HBA_CHECK_SQL, "postgres");
     const file = path.join(main.dir, READONLY_FILE);
     if (!(await exists(file)))
@@ -694,14 +721,14 @@ export interface DatabaseShape {
   ctype: string;
 }
 export type Catalog = Record<string, { oid: number; shape: DatabaseShape }>;
-/** Main's `app` plus Lizardtail's `app_prev_<ts>` and `app_reset_<ts>` databases. */
+/** Main's `app` plus databases named like `app_prev_<ts>` and `app_reset_<ts>_<n>`. */
 export async function databases(p: Plan): Promise<Catalog> {
   const out = await psql(
     p,
     `SELECT coalesce(json_object_agg(datname, json_build_object('oid', oid::bigint,
   'shape', json_build_object('owner', pg_get_userbyid(datdba), 'encoding', pg_encoding_to_char(encoding),
                              'collate', datcollate, 'ctype', datctype))), '{}')
-FROM pg_database WHERE datname = 'app' OR datname ~ '^app_(prev|reset)_[0-9]+$'`,
+FROM pg_database WHERE datname = 'app' OR datname ~ '^app_(prev_[0-9]+|reset_[0-9]+_[0-9]+)$'`,
     "postgres",
   );
   return JSON.parse(out.trim());
@@ -752,30 +779,43 @@ SELECT count(*) FROM pg_database WHERE datname = ${db};
       `Refusing to drop ${name}: it is not the database this reset created`,
     );
 }
-/** Rename a database once no session is connected to it (sessions are ended, then retried). */
-export async function renameDatabase(p: Plan, from: string, to: string) {
-  await psql(
-    p,
-    `DO $$ BEGIN
-  FOR i IN 1..60 LOOP
-    PERFORM pg_terminate_backend(pid) FROM pg_stat_activity
-      WHERE datname = ${literal(from)} AND pid <> pg_backend_pid();
-    BEGIN
-      EXECUTE format('ALTER DATABASE %I RENAME TO %I', ${literal(from)}, ${literal(to)});
-      RETURN;
-    EXCEPTION WHEN object_in_use THEN PERFORM pg_sleep(0.25);
-    END;
-  END LOOP;
-  RAISE EXCEPTION 'Sessions kept connecting to %; not renamed', ${literal(from)};
-END $$;
-`,
-    "postgres",
-  );
-}
 /**
- * Give `to` exactly the database ACL of `from`: every entry is replayed by its
- * original grantor (grant options first), then the two ACLs must match. The
- * database-level settings follow the same way and must match too.
+ * Rename a database once no session is connected to it. Each attempt is its
+ * own psql session and transaction, so pg_stat_activity is read fresh.
+ */
+export async function renameDatabase(p: Plan, from: string, to: string) {
+  for (let i = 0; ; i++) {
+    try {
+      await psql(
+        p,
+        `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+  WHERE datname = ${literal(from)} AND pid <> pg_backend_pid();
+SELECT format('ALTER DATABASE %I RENAME TO %I', ${literal(from)}, ${literal(to)}) \\gexec
+`,
+        "postgres",
+      );
+      return;
+    } catch (e) {
+      if (i === 59 || !/is being accessed by other users/.test(String(e)))
+        throw e;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+}
+// Grants a reset can carry over: made by the database owner (superuser grants
+// are recorded as the owner's), without grant options.
+const DELEGATED = (db: string) =>
+  `SELECT format('%s to %s%s (granted by %s)', a.privilege_type,
+                 CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END,
+                 CASE WHEN a.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END,
+                 quote_ident(pg_get_userbyid(a.grantor)))
+   FROM pg_database d, aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
+   WHERE d.datname = ${db} AND (a.is_grantable OR a.grantor <> d.datdba)`;
+/**
+ * Give `to` exactly the database ACL of `from`. Only grants made by the owner
+ * without grant options are supported (checked before a reset starts and
+ * again here); each is replayed as the superuser, which records the owner as
+ * grantor, then the two ACLs must match.
  */
 export async function copyDatabaseAcl(p: Plan, from: string, to: string) {
   const [src, dst] = [literal(from), literal(to)];
@@ -783,75 +823,212 @@ export async function copyDatabaseAcl(p: Plan, from: string, to: string) {
     `SELECT a.* FROM pg_database d, aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a WHERE d.datname = ${db}`;
   await psql(
     p,
-    `DO $$ DECLARE x record; missing int; BEGIN
+    `DO $$ DECLARE x record; BEGIN
   IF NOT EXISTS (SELECT FROM pg_database WHERE datname = ${src}) THEN
     RAISE EXCEPTION 'No database %', ${src};
+  END IF;
+  IF EXISTS (${DELEGATED(src)}) THEN
+    RAISE EXCEPTION 'The ACL of % has grant options or grants by another role: %', ${src},
+      (SELECT string_agg(g, '; ') FROM (${DELEGATED(src)}) t(g));
   END IF;
   FOR x IN SELECT DISTINCT grantee FROM (${items(dst)}) a LOOP
     EXECUTE format('REVOKE ALL ON DATABASE %I FROM %s CASCADE', ${dst}, ${who("x.grantee")});
   END LOOP;
-  FOR pass IN 1..20 LOOP
-    missing := 0;
-    FOR x IN SELECT s.* FROM (${items(src)}) s WHERE NOT EXISTS (
-               SELECT FROM (${items(dst)}) c
-               WHERE (c.grantor, c.grantee, c.privilege_type, c.is_grantable)
-                   = (s.grantor, s.grantee, s.privilege_type, s.is_grantable)) LOOP
-      missing := missing + 1;
-      EXECUTE format('SET LOCAL ROLE %I', pg_get_userbyid(x.grantor));
-      EXECUTE format('GRANT %s ON DATABASE %I TO %s%s', x.privilege_type, ${dst}, ${who("x.grantee")},
-                     CASE WHEN x.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END);
-      RESET ROLE;
-    END LOOP;
-    EXIT WHEN missing = 0;
+  FOR x IN ${items(src)} LOOP
+    EXECUTE format('GRANT %s ON DATABASE %I TO %s', x.privilege_type, ${dst}, ${who("x.grantee")});
   END LOOP;
   IF ARRAY(SELECT (a.grantor, a.grantee, a.privilege_type, a.is_grantable)::text FROM (${items(dst)}) a ORDER BY 1)
      IS DISTINCT FROM
      ARRAY(SELECT (a.grantor, a.grantee, a.privilege_type, a.is_grantable)::text FROM (${items(src)}) a ORDER BY 1) THEN
     RAISE EXCEPTION 'Could not give % the database ACL of %', ${dst}, ${src};
   END IF;
-  -- Database-level settings (ALTER DATABASE / ALTER ROLE ... IN DATABASE SET)
-  -- belong to the database OID, so they are carried over as well. A value is
-  -- tried in its stored form first (list settings such as search_path), then
-  -- as a literal.
-  FOR x IN SELECT r.setrole FROM pg_db_role_setting r JOIN pg_database d ON d.oid = r.setdatabase
-           WHERE d.datname = ${dst} LOOP
-    EXECUTE CASE WHEN x.setrole = 0 THEN format('ALTER DATABASE %I RESET ALL', ${dst})
-                 ELSE format('ALTER ROLE %I IN DATABASE %I RESET ALL', pg_get_userbyid(x.setrole), ${dst}) END;
-  END LOOP;
-  FOR x IN SELECT r.setrole, unnest(r.setconfig) AS item FROM pg_db_role_setting r
-           JOIN pg_database d ON d.oid = r.setdatabase WHERE d.datname = ${src} LOOP
-    DECLARE
-      k text := split_part(x.item, '=', 1);
-      v text := substr(x.item, length(split_part(x.item, '=', 1)) + 2);
-      target text := CASE WHEN x.setrole = 0 THEN format('DATABASE %I', ${dst})
-                          ELSE format('ROLE %I IN DATABASE %I', pg_get_userbyid(x.setrole), ${dst}) END;
-    BEGIN
-      BEGIN
-        EXECUTE format('ALTER %s SET %I = %s', target, k, v);
-      EXCEPTION WHEN OTHERS THEN
-        EXECUTE format('ALTER %s SET %I = %L', target, k, v);
-      END;
-    END;
-  END LOOP;
-  IF ARRAY(SELECT (r.setrole, r.setconfig)::text FROM pg_db_role_setting r JOIN pg_database d ON d.oid = r.setdatabase
-           WHERE d.datname = ${dst} ORDER BY 1)
-     IS DISTINCT FROM
-     ARRAY(SELECT (r.setrole, r.setconfig)::text FROM pg_db_role_setting r JOIN pg_database d ON d.oid = r.setdatabase
-           WHERE d.datname = ${src} ORDER BY 1) THEN
-    RAISE EXCEPTION 'Could not give % the database settings of %', ${dst}, ${src};
-  END IF;
 END $$;
 `,
     "postgres",
   );
 }
+/**
+ * Settings whose stored value is a list of quoted names; pg_dump's
+ * `variable_is_guc_list_quote` (dumputils.c) knows the same ones.
+ */
+const LIST_SETTINGS = new Set([
+  "local_preload_libraries",
+  "search_path",
+  "session_preload_libraries",
+  "shared_preload_libraries",
+  "temp_tablespaces",
+  "unix_socket_directories",
+]);
+/**
+ * pg_dump's SplitGUCList: comma-separated names, each either double-quoted
+ * (`""` is a quote) or unquoted up to a comma or whitespace. Returns undefined
+ * where pg_dump's parser fails, and for an empty list.
+ */
+export function splitSettingList(raw: string): string[] | undefined {
+  const space = (c: string | undefined) =>
+    c !== undefined && " \t\n\r\f\v".includes(c);
+  const out: string[] = [];
+  let i = 0;
+  while (space(raw[i])) i++;
+  if (i === raw.length) return undefined;
+  for (;;) {
+    let item = "";
+    if (raw[i] === '"') {
+      i++;
+      for (;;) {
+        const end = raw.indexOf('"', i);
+        if (end < 0) return undefined;
+        item += raw.slice(i, end);
+        i = end + 1;
+        if (raw[i] !== '"') break;
+        item += '"';
+        i++;
+      }
+    } else {
+      const start = i;
+      while (i < raw.length && raw[i] !== "," && !space(raw[i])) i++;
+      if (i === start) return undefined;
+      item = raw.slice(start, i);
+    }
+    out.push(item);
+    while (space(raw[i])) i++;
+    if (raw[i] === ",") {
+      i++;
+      while (space(raw[i])) i++;
+    } else if (i === raw.length) return out;
+    else return undefined;
+  }
+}
+const ident = (s: string) => `"${s.replace(/"/g, '""')}"`;
+interface SettingRow {
+  role: string | null;
+  config: string[];
+}
+/**
+ * The ALTER statements that give `to` one stored setting, as pg_dump writes
+ * them: scalar values as string literals (so `default` stays the literal
+ * text), list settings split by pg_dump's rules with each element a literal.
+ * Throws for a list it cannot parse.
+ */
+export function settingStatement(
+  to: string,
+  role: string | null,
+  item: string,
+) {
+  const at = item.indexOf("=");
+  if (at <= 0) throw Error(`Unparseable database setting ${item}`);
+  const key = item.slice(0, at);
+  const raw = item.slice(at + 1);
+  let value = literal(raw);
+  if (LIST_SETTINGS.has(key.toLowerCase())) {
+    const list = splitSettingList(raw);
+    if (!list)
+      throw Error(
+        `The list setting ${item} cannot be parsed safely; db reset refuses to carry it over. Set it again in a plain form (ALTER DATABASE ... SET ${key} TO 'a', 'b') or reset it, then rerun`,
+      );
+    value = list.map(literal).join(", ");
+  }
+  const target = role
+    ? `ROLE ${ident(role)} IN DATABASE ${ident(to)}`
+    : `DATABASE ${ident(to)}`;
+  return `ALTER ${target} SET ${ident(key)} TO ${value};`;
+}
+async function databaseSettings(p: Plan, database: string) {
+  const out = await psql(
+    p,
+    `SELECT coalesce(json_agg(json_build_object('role',
+         CASE WHEN r.setrole = 0 THEN NULL ELSE pg_get_userbyid(r.setrole) END, 'config', r.setconfig)
+         ORDER BY r.setrole), '[]')
+FROM pg_db_role_setting r JOIN pg_database d ON d.oid = r.setdatabase WHERE d.datname = ${literal(database)}`,
+    "postgres",
+  );
+  return JSON.parse(out.trim()) as SettingRow[];
+}
+/**
+ * Refuse to start a reset that cannot be carried over exactly: grant options
+ * or grants by another role on main's database, or a list setting pg_dump's
+ * rules cannot parse.
+ */
+export async function assertResettable(p: Plan) {
+  const delegated = (await psql(p, DELEGATED(literal("app")), "postgres"))
+    .trim()
+    .split("\n")
+    .filter(Boolean);
+  if (delegated.length)
+    throw Error(
+      `Main's database ACL has grant options or grants made by a role other than its owner (${delegated.join("; ")}). db reset carries over only grants made by the owner or a superuser without grant options; revoke these (REVOKE ... CASCADE), grant again as the owner if needed, and rerun. Nothing was changed.`,
+    );
+  for (const row of await databaseSettings(p, "app"))
+    for (const item of row.config) settingStatement("app", row.role, item);
+}
+/**
+ * Give `to` (still fenced) the database-level settings of `from`: ALTER
+ * DATABASE ... SET and ALTER ROLE ... IN DATABASE ... SET. They must match.
+ */
+export async function copyDatabaseSettings(p: Plan, from: string, to: string) {
+  const rows = await databaseSettings(p, from);
+  const statements = rows.flatMap((r) =>
+    r.config.map((item) => settingStatement(to, r.role, item)),
+  );
+  const same = (db: string) =>
+    `ARRAY(SELECT (r.setrole, r.setconfig)::text FROM pg_db_role_setting r
+           JOIN pg_database d ON d.oid = r.setdatabase WHERE d.datname = ${literal(db)} ORDER BY 1)`;
+  await psql(
+    p,
+    `BEGIN;
+SELECT format('ALTER DATABASE %I RESET ALL', ${literal(to)}) \\gexec
+SELECT format('ALTER ROLE %I IN DATABASE %I RESET ALL', pg_get_userbyid(r.setrole), ${literal(to)})
+  FROM pg_db_role_setting r JOIN pg_database d ON d.oid = r.setdatabase
+  WHERE d.datname = ${literal(to)} AND r.setrole <> 0 \\gexec
+${statements.join("\n")}
+DO $$ BEGIN
+  IF ${same(to)} IS DISTINCT FROM ${same(from)} THEN
+    RAISE EXCEPTION 'Could not give % the database settings of %', ${literal(to)}, ${literal(from)};
+  END IF;
+END $$;
+COMMIT;
+`,
+    "postgres",
+  );
+}
+const LEDGER_FILE = "previous.json";
+interface LedgerEntry {
+  name: string;
+  oid: number;
+  at: string;
+}
+const ledgerOf = async (p: Plan) =>
+  (
+    await json<{ databases: LedgerEntry[] }>(path.join(p.dir, LEDGER_FILE), {
+      databases: [],
+    })
+  ).databases;
+/** Durably record that `name` (with `oid`) is one of main's previous databases. */
+export async function rememberPrevious(p: Plan, name: string, oid: number) {
+  const entries = (await ledgerOf(p)).filter((e) => e.name !== name);
+  entries.push({ name, oid, at: new Date().toISOString() });
+  await durable(path.join(p.dir, LEDGER_FILE), { databases: entries });
+}
+export async function forgetPrevious(p: Plan, name: string) {
+  const entries = await ledgerOf(p);
+  if (entries.some((e) => e.name === name))
+    await durable(path.join(p.dir, LEDGER_FILE), {
+      databases: entries.filter((e) => e.name !== name),
+    });
+}
 const PREVIOUS = /^app_prev_(\d+)$/;
-/** Newest first: the databases a reset kept as main's previous data. */
+/**
+ * Newest first: main's previous databases recorded in Lizardtail's ledger that
+ * still exist under the recorded name with the recorded OID. A database is
+ * never treated as a previous database by its name alone.
+ */
 export async function previousDatabases(p: Plan) {
-  return Object.keys(await databases(p))
-    .filter((n) => PREVIOUS.test(n))
+  const cat = await databases(p);
+  return (await ledgerOf(p))
+    .filter((e) => PREVIOUS.test(e.name) && cat[e.name]?.oid === e.oid)
     .sort(
-      (a, b) => Number(PREVIOUS.exec(b)![1]) - Number(PREVIOUS.exec(a)![1]),
+      (a, b) =>
+        Number(PREVIOUS.exec(b.name)![1]) - Number(PREVIOUS.exec(a.name)![1]),
     );
 }
 export const BACKUP = /^backup-(\d+)\.(sql|sqlite)$/;
@@ -868,20 +1045,27 @@ export async function pruneBackups(dir: string, keep: number) {
 /**
  * Retention is opt-in: without `database.keepBackups` nothing is pruned. It
  * keeps the newest `keepBackups` backup files and, separately, the newest
- * `keepBackups` previous databases (`app_prev_<ts>`). While a main reset is
- * pending nothing is pruned.
+ * `keepBackups` previous databases recorded in the ledger (never matched by
+ * name alone). While a main reset is pending nothing is pruned.
  */
 export async function applyRetention(p: Plan) {
   const keep = p.project.database?.keepBackups;
   if (keep === undefined || (await exists(path.join(p.dir, RESET_FILE))))
     return [];
   const removed = await pruneBackups(p.dir, keep);
-  if (p.project.database?.kind === "postgres")
-    for (const name of (await previousDatabases(p)).slice(keep)) {
-      const entry = (await databases(p))[name];
-      await dropDatabase(p, name, entry.oid);
-      removed.push(name);
+  if (p.project.database?.kind === "postgres") {
+    const live = await previousDatabases(p);
+    for (const e of live.slice(keep)) {
+      await dropDatabase(p, e.name, e.oid);
+      await forgetPrevious(p, e.name);
+      removed.push(e.name);
     }
+    // Entries whose database is gone or now has another OID are not ours to
+    // touch; only the ledger entry goes.
+    for (const e of await ledgerOf(p))
+      if (!live.some((x) => x.name === e.name && x.oid === e.oid))
+        await forgetPrevious(p, e.name);
+  }
   return removed;
 }
 /** Write a private, complete backup of main's database, then apply retention. */

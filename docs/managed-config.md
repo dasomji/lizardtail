@@ -115,16 +115,18 @@ Further PostgreSQL database options:
   main, and re-validate afterwards. The server only receives a SCRAM verifier,
   never the password. `lizardtail db fork` creates the private copy (the same clone path
   as copy mode) and switches the instance to it.
-- `seed`: command run after `migrate` by `lizardtail db reset --instance main`,
-  with the managed environment against the new, empty, migrated main database
-  (it already carries the name `app`; the old one is `app_prev_<ts>`).
+- `seed`: command run after `migrate` by `lizardtail db reset --instance main`
+  (PostgreSQL only), with the managed environment against the new, empty,
+  migrated main database (it already carries the name `app` and main's
+  database-level settings; the old one is `app_prev_<ts>`).
 - `keepBackups`: opt-in retention for automatic `backup-<ms>.sql`/`.sqlite` files
   in main's state directory and for the previous databases (`app_prev_<ts>`) a
   main reset keeps. Without it everything is kept. With it, the newest
   `keepBackups` backup files and, separately, the newest `keepBackups` previous
-  databases are kept after each new backup or reset, except while a main reset
-  is pending; the same count applies to SQLite `.sqlite` backups. `import.sql`
-  and other files are never deleted automatically.
+  databases recorded in `previous.json` (same name and OID; never by name
+  alone) are kept after each new backup or reset, except while a main reset is
+  pending; the same count applies to SQLite `.sqlite` backups. `import.sql` and
+  other files are never deleted automatically.
 
 Registered instances keep the manifest from their last `plan`/`up`; re-plan an
 instance (main included) after changing these options. SQLite uses `{"kind":"sqlite","source":"database/database.sqlite",

@@ -407,7 +407,7 @@ test("read-only setup sends only a SCRAM verifier, grants explicit reads and ena
   // Atomic hba replacement: temp file beside the live one, previous kept.
   assert.match(
     HBA_SCRIPT,
-    /cp -p "\$f" "\$f\.lizardtail\.prev"\nmv -f "\$tmp" "\$f"$/,
+    /if cmp -s "\$tmp" "\$f"; then echo unchanged; exit 0; fi\ncp -p "\$f" "\$f\.lizardtail\.prev"\nmv -f "\$tmp" "\$f"\necho changed$/,
   );
   assert.match(HBA_RESTORE_SCRIPT, /mv -f "\$tmp" "\$f"$/);
   // TEMPORARY and EXECUTE go back only to roles that effectively held them.
@@ -626,27 +626,44 @@ test("shared read-only features refuse migrate until forked and report shared/fo
     await rm(temp, { recursive: true, force: true });
   }
 });
-test("main reset by swap-by-rename recovers from a crash between any two steps and never drops main's data", async () => {
+test("main reset by swap-by-rename recovers from a crash between any two steps, never drops main's data or anything that was reachable", async () => {
   const { runReset, restorePrevious } = await import("../src/managed/reset.js");
   const ORIGINAL_ACL = "{=Tc/owner,owner=CTc/owner,app=c/owner}";
-  type Db = { oid: number; data: string; acl: string };
+  const SETTINGS = 'search_path="$user", public, odd';
+  type Db = {
+    oid: number;
+    data: string;
+    acl: string;
+    settings: string;
+    exposed?: boolean;
+  };
   type World = {
     journal: any;
     dbs: Record<string, Db>;
+    ledger: Record<string, number>;
     nextOid: number;
     running: boolean;
     drops: number[];
     calls: string[];
-    clock: number;
+    logs: string[];
   };
   const fresh = (): World => ({
     journal: null,
-    dbs: { app: { oid: 1, data: "original", acl: ORIGINAL_ACL } },
+    dbs: {
+      app: {
+        oid: 1,
+        data: "original",
+        acl: ORIGINAL_ACL,
+        settings: SETTINGS,
+        exposed: true,
+      },
+    },
+    ledger: {},
     nextOid: 100,
     running: true,
     drops: [],
     calls: [],
-    clock: 1000,
+    logs: [],
   });
   const realNow = Date.now;
   // `crashAt` stops the run for good before that step (the process died).
@@ -688,12 +705,19 @@ test("main reset by swap-by-rename recovers from a crash between any two steps a
             ]),
           ),
         ),
+        preflight: step("preflight", () => {}),
         previous: step("previous", () =>
-          Object.keys(w.dbs)
-            .filter((k) => k.startsWith("app_prev_"))
+          Object.keys(w.ledger)
+            .filter((k) => w.dbs[k]?.oid === w.ledger[k])
             .sort()
             .at(-1),
         ),
+        remember: step("remember", (name: string, oid: number) => {
+          w.ledger[name] = oid;
+        }),
+        forget: step("forget", (name: string) => {
+          delete w.ledger[name];
+        }),
         quiesce: step("quiesce", () => {}),
         backup: step("backup", () => {
           assert.equal(w.dbs.app.data, "original");
@@ -701,11 +725,17 @@ test("main reset by swap-by-rename recovers from a crash between any two steps a
         }),
         create: step("create", (name: string) => {
           assert.ok(!w.dbs[name]);
-          w.dbs[name] = { oid: w.nextOid++, data: "empty", acl: "{}" };
+          w.dbs[name] = {
+            oid: w.nextOid++,
+            data: "empty",
+            acl: "{}",
+            settings: "",
+          };
           return w.dbs[name].oid;
         }),
         drop: step("drop", (name: string, oid: number) => {
           assert.equal(w.dbs[name]?.oid, oid);
+          assert.ok(!w.dbs[name].exposed, `dropped reachable ${name}`);
           w.drops.push(oid);
           delete w.dbs[name];
         }),
@@ -714,8 +744,15 @@ test("main reset by swap-by-rename recovers from a crash between any two steps a
           w.dbs[to] = w.dbs[from];
           delete w.dbs[from];
         }),
+        copySettings: step("copySettings", (from: string, to: string) => {
+          assert.ok(!w.dbs[to].exposed);
+          w.dbs[to].settings = w.dbs[from].settings;
+        }),
         migrate: step("migrate", () => {
           assert.equal(w.dbs.app.data, "empty");
+          // Settings are in place before migrate, and the database is fenced.
+          assert.equal(w.dbs.app.settings, SETTINGS);
+          assert.ok(!w.dbs.app.exposed);
           w.dbs.app.data = "migrated";
         }),
         seed: step("seed", () => {
@@ -724,11 +761,13 @@ test("main reset by swap-by-rename recovers from a crash between any two steps a
         }),
         mark: step("mark", () => {}),
         copyAccess: step("copyAccess", (from: string, to: string) => {
+          assert.equal(w.journal.phase, "exposing");
           w.dbs[to].acl = w.dbs[from].acl;
+          w.dbs[to].exposed = true;
         }),
         retention: step("retention", () => {}),
         revalidate: step("revalidate", () => {}),
-        log: () => {},
+        log: (m: string) => void w.logs.push(m),
       },
     };
   };
@@ -737,9 +776,22 @@ test("main reset by swap-by-rename recovers from a crash between any two steps a
     const clean = fresh();
     await runReset(ops(clean).ops);
     assert.deepEqual(clean.dbs, {
-      app: { oid: 100, data: "seeded", acl: ORIGINAL_ACL },
-      app_prev_1000: { oid: 1, data: "original", acl: ORIGINAL_ACL },
+      app: {
+        oid: 100,
+        data: "seeded",
+        acl: ORIGINAL_ACL,
+        settings: SETTINGS,
+        exposed: true,
+      },
+      app_prev_1000: {
+        oid: 1,
+        data: "original",
+        acl: ORIGINAL_ACL,
+        settings: SETTINGS,
+        exposed: true,
+      },
     });
+    assert.deepEqual(clean.ledger, { app_prev_1000: 1 });
     assert.equal(clean.journal, null);
     assert.equal(clean.running, true);
     const finalState = (w: World, where: string) => {
@@ -752,17 +804,34 @@ test("main reset by swap-by-rename recovers from a crash between any two steps a
           oid: 1,
           data: "original",
           acl: ORIGINAL_ACL,
+          settings: SETTINGS,
+          exposed: true,
         },
         where,
       );
-      assert.ok(
-        !Object.keys(w.dbs).some((k) => k.startsWith("app_reset_")),
+      // A leftover new database exists only if its OID was never journaled,
+      // and then it was reported, not dropped.
+      for (const k of Object.keys(w.dbs).filter((k) =>
+        k.startsWith("app_reset_"),
+      ))
+        assert.ok(
+          w.logs.some((l) => l.startsWith(`Left ${k} alone`)),
+          `${where}: ${k} silently left`,
+        );
+      // The ledger lists exactly the previous databases that exist.
+      assert.deepEqual(
+        w.ledger,
+        Object.fromEntries(
+          Object.entries(w.dbs)
+            .filter(([k]) => k.startsWith("app_prev_"))
+            .map(([k, v]) => [k, v.oid]),
+        ),
         where,
       );
       assert.equal(w.journal, null, where);
       assert.equal(w.running, true, where);
     };
-    let afterUnfence = false;
+    const seen = { orphan: 0, exposingRestore: 0, unfencedResume: 0 };
     for (let at = 0; at < clean.calls.length; at++) {
       for (const recovery of ["resume", "restore"] as const) {
         const w = fresh();
@@ -772,7 +841,6 @@ test("main reset by swap-by-rename recovers from a crash between any two steps a
         const phase = w.journal?.phase;
         const step = clean.calls[at];
         const where = `crash before step ${at} (${step}, phase ${phase}), ${recovery}`;
-        if (step === "clear" && phase === "unfenced") afterUnfence = true;
         if (!w.journal && w.dbs.app.data === "seeded") {
           // Crashed after the journal was removed: the reset is complete.
           assert.ok(["retention", "start"].includes(step), where);
@@ -783,43 +851,69 @@ test("main reset by swap-by-rename recovers from a crash between any two steps a
           assert.deepEqual(Object.keys(w.dbs), ["app"], where);
           continue;
         }
+        const orphan =
+          w.journal.resetName &&
+          w.dbs[w.journal.resetName] &&
+          w.journal.resetOid === undefined;
+        if (orphan) seen.orphan++;
         w.calls = [];
         if (recovery === "resume") {
           await runReset(ops(w).ops);
           finalState(w, where);
           assert.equal(w.dbs.app.data, "seeded", where);
           assert.equal(w.dbs.app.acl, ORIGINAL_ACL, where);
-          // Once seeded, recovery never drops anything again.
-          if (phase === "seeded" || phase === "unfenced")
+          assert.equal(w.dbs.app.settings, SETTINGS, where);
+          if (phase === "unfenced") {
+            seen.unfencedResume++;
             assert.ok(!w.calls.includes("drop"), where);
+            assert.ok(!w.calls.includes("rename"), where);
+          }
         } else {
           await restorePrevious(ops(w).ops);
           finalState(w, where);
-          assert.deepEqual(Object.keys(w.dbs), ["app"], where);
           assert.equal(w.dbs.app.oid, 1, where);
+          if (["seeded", "exposing", "unfenced"].includes(phase)) {
+            // The replacement may have been reachable: kept, never dropped.
+            if (phase === "exposing") seen.exposingRestore++;
+            assert.deepEqual(w.drops, [], where);
+            const kept = Object.entries(w.dbs).find(([, d]) => d.oid === 100);
+            assert.match(kept?.[0] ?? "", /^app_prev_\d+$/, where);
+            assert.equal(kept?.[1].data, "seeded", where);
+          } else
+            assert.deepEqual(
+              Object.keys(w.dbs).filter((k) => !k.startsWith("app_reset_")),
+              ["app"],
+              where,
+            );
         }
       }
     }
-    assert.ok(afterUnfence, "crash after unfence, before journal removal");
+    assert.ok(seen.orphan >= 2, `orphan cases: ${seen.orphan}`);
+    assert.ok(seen.exposingRestore >= 1, "restore during exposing");
+    assert.ok(seen.unfencedResume >= 1, "resume after unfence");
+
+    // A preflight refusal changes nothing and leaves no journal.
+    const refused = fresh();
+    await assert.rejects(
+      runReset(ops(refused, -1, "preflight").ops),
+      /preflight failed/,
+    );
+    assert.equal(refused.journal, null);
+    assert.deepEqual(Object.keys(refused.dbs), ["app"]);
 
     // A failure before anything is renamed drops only this reset's database.
-    const failed = fresh();
-    await assert.rejects(
-      runReset(ops(failed, -1, "rename").ops),
-      /did not finish; main's previous data is intact/,
-    );
     const early = fresh();
     await assert.rejects(
-      runReset(ops(early, -1, "backup").ops),
-      /stopped before changing main/,
+      runReset(ops(early, -1, "copySettings").ops),
+      /stopped before changing main; main was not changed/,
     );
-    assert.deepEqual(early.dbs, {
-      app: { oid: 1, data: "original", acl: ORIGINAL_ACL },
-    });
+    assert.deepEqual(Object.keys(early.dbs), ["app"]);
+    assert.deepEqual(early.drops, [100]);
     assert.equal(early.journal, null);
     assert.equal(early.running, true);
 
-    // A failed seed keeps the journal; the rerun rebuilds a fresh database.
+    // A failed seed keeps the journal; the rerun rebuilds a fresh database
+    // under a new attempt name, dropping only the unexposed one it created.
     const seedFails = fresh();
     await assert.rejects(
       runReset(ops(seedFails, -1, "seed").ops),
@@ -831,18 +925,17 @@ test("main reset by swap-by-rename recovers from a crash between any two steps a
     await runReset(ops(seedFails).ops);
     finalState(seedFails, "after failed seed");
     assert.deepEqual(seedFails.drops, [100]);
+    assert.equal(seedFails.dbs.app.oid, 101);
     assert.equal(seedFails.dbs.app.data, "seeded");
 
     // After a completed reset, restore-previous swaps without dropping: the
     // seeded database is kept as a newer previous database.
-    Date.now = () => 2000;
     const done = structuredClone(clean);
     done.calls = [];
     await restorePrevious(ops(done).ops);
-    assert.deepEqual(done.dbs, {
-      app: { oid: 1, data: "original", acl: ORIGINAL_ACL },
-      app_prev_2000: { oid: 100, data: "seeded", acl: ORIGINAL_ACL },
-    });
+    assert.equal(done.dbs.app.oid, 1);
+    assert.equal(done.dbs.app_prev_1001.oid, 100); // never reuses `from`'s name
+    assert.deepEqual(done.ledger, { app_prev_1001: 100 });
     assert.deepEqual(done.drops, []);
     // A crash in that restore resumes from its own journal.
     let resumedRestores = 0;
@@ -863,6 +956,73 @@ test("main reset by swap-by-rename recovers from a crash between any two steps a
     assert.ok(resumedRestores >= 3, String(resumedRestores));
   } finally {
     Date.now = realNow;
+  }
+});
+test("database settings are carried over as pg_dump writes them; unsafe lists refuse", async () => {
+  const { settingStatement, splitSettingList } =
+    await import("../src/managed/resources.js");
+  assert.equal(
+    settingStatement("app", null, "application_name=default"),
+    `ALTER DATABASE "app" SET "application_name" TO 'default';`,
+  );
+  assert.equal(
+    settingStatement("app_reset_1_1", "smoke_app", "application_name=it's; x"),
+    `ALTER ROLE "smoke_app" IN DATABASE "app_reset_1_1" SET "application_name" TO 'it''s; x';`,
+  );
+  assert.equal(
+    settingStatement(
+      "app",
+      null,
+      'search_path="$user", public, "Odd ""q"" Schema"',
+    ),
+    `ALTER DATABASE "app" SET "search_path" TO '$user', 'public', 'Odd "q" Schema';`,
+  );
+  assert.deepEqual(splitSettingList('""'), [""]);
+  assert.deepEqual(splitSettingList(" a ,b\t"), ["a", "b"]);
+  for (const bad of ['"open', "a b", "a,,b", "", "  "])
+    assert.equal(splitSettingList(bad), undefined, JSON.stringify(bad));
+  assert.throws(
+    () => settingStatement("app", null, 'search_path="open'),
+    /cannot be parsed safely/,
+  );
+  // Only the known list settings are split; anything else is one literal.
+  assert.equal(
+    settingStatement("app", null, 'work_mem="8MB", x'),
+    `ALTER DATABASE "app" SET "work_mem" TO '"8MB", x';`,
+  );
+});
+test("durable state writes are fsynced files that can also be removed", async () => {
+  const { durable } = await import("../src/managed/system.js");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "lt-durable-"));
+  try {
+    const file = path.join(dir, "sub", "reset.json");
+    await durable(file, { phase: "prepared" });
+    assert.deepEqual(JSON.parse(await readFile(file, "utf8")), {
+      phase: "prepared",
+    });
+    await durable(file, null);
+    await assert.rejects(readFile(file), /ENOENT/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+test("db reset refuses SQLite main before touching anything", async () => {
+  const { reset } = await import("../src/managed/cli.js");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "lt-sqlite-reset-"));
+  try {
+    const main = {
+      instance: "main",
+      dir,
+      project: { database: { kind: "sqlite", seed: ["true"] } },
+    } as any;
+    for (const restore of [false, true])
+      await assert.rejects(
+        reset(main, restore),
+        /support PostgreSQL main only; SQLite main has no reset/,
+      );
+    await assert.rejects(readFile(path.join(dir, "reset.json")), /ENOENT/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
 test("dump completeness requires the footer at the end, not just somewhere in the data", async () => {
@@ -921,7 +1081,10 @@ test("dump completeness requires the footer at the end, not just somewhere in th
       dir,
       project: { database: { kind: "postgres", migrate: ["true"] } },
     } as any;
-    await assert.rejects(importDump(main, truncated), /complete plain SQL/);
+    await assert.rejects(
+      importDump(main, truncated),
+      /complete plain SQL pg_dump file: Incomplete or non-pg_dump file/,
+    );
     // CRLF line ends are accepted by the check (bytes untouched).
     const crlf = (
       head +
@@ -945,6 +1108,11 @@ test("dump completeness requires the footer at the end, not just somewhere in th
         ),
       ),
       /made with pg_dump --create/,
+    );
+    // importDump keeps that actionable message.
+    await assert.rejects(
+      importDump(main, path.join(dir, "create.sql")),
+      /made with pg_dump --create; dump without --create/,
     );
     // Both imports refuse while a main reset is pending.
     await writeFile(path.join(dir, "reset.json"), "{}");
