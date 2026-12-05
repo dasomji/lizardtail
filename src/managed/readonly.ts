@@ -97,9 +97,10 @@ const holders = (
     WHERE rolname !~ '^pg_' AND rolname <> '${role}' AND NOT rolsuper AND ${check})`;
 
 /**
- * One transaction: explicit read grants, PUBLIC write paths moved to ordinary
- * roles, validation, and LOGIN only as the last statement. Any failed check
- * rolls everything back, leaving the role NOLOGIN from SUSPEND_SQL.
+ * One transaction: explicit read grants (including a direct CONNECT, so it
+ * works when PUBLIC has none), PUBLIC write paths moved to the roles that held
+ * them, and validation. The role stays NOLOGIN: ENABLE_SQL sets LOGIN only
+ * after the loaded hba policy was probed. A failed check rolls everything back.
  */
 export function setupSql(verifier: string) {
   if (
@@ -120,6 +121,7 @@ BEGIN
     EXECUTE format('REVOKE %I FROM ${role}', x.rolname);
   END LOOP;
   EXECUTE format('REVOKE ALL ON DATABASE %I FROM ${role}', current_database());
+  EXECUTE format('GRANT CONNECT ON DATABASE %I TO ${role}', current_database());
   -- Temporary objects: PUBLIC loses TEMPORARY on this database; roles that had it keep it.
   had := ${holders("has_database_privilege(oid, current_database(), 'TEMPORARY')")};
   EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC', current_database());
@@ -171,8 +173,7 @@ END $$;
 ALTER DEFAULT PRIVILEGES FOR ROLE postgres GRANT SELECT ON TABLES TO ${role};
 ALTER DEFAULT PRIVILEGES FOR ROLE postgres GRANT SELECT ON SEQUENCES TO ${role};
 ${validateSql}
-${HBA_CHECK_SQL}ALTER ROLE ${role} LOGIN;
-COMMIT;
+${HBA_CHECK_SQL}COMMIT;
 `;
 }
 
@@ -210,7 +211,7 @@ BEGIN
   END IF;
   IF current_setting('server_version_num')::int >= 170000 THEN
     EXECUTE $q$SELECT c.oid::regclass::text FROM pg_class c
-               WHERE c.relkind IN ('r', 'p', 'm') AND has_table_privilege($1, c.oid, 'MAINTAIN')
+               WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND has_table_privilege($1, c.oid, 'MAINTAIN')
                LIMIT 1$q$ INTO bad USING r;
     IF bad IS NOT NULL THEN
       RAISE EXCEPTION '${role} can maintain % (VACUUM, REFRESH, LOCK); revoke MAINTAIN or use database.features "copy"', bad;
@@ -244,3 +245,9 @@ BEGIN
     RAISE EXCEPTION '${role} can read pg_authid; refusing shared access';
   END IF;
 END $$;`;
+/** The last step, after probes: validate again and enable LOGIN in one transaction. */
+export const ENABLE_SQL = `BEGIN;
+${validateSql}
+${HBA_CHECK_SQL}ALTER ROLE ${role} LOGIN;
+COMMIT;
+`;

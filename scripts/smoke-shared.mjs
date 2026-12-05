@@ -26,7 +26,7 @@ const root = await mkdtemp(path.join(os.tmpdir(), "lt-shared-"));
 process.env.LIZARDTAIL_STATE_DIR = path.join(root, "s");
 process.env.LIZARDTAIL_HOST_CONFIG = path.join(root, "host.json");
 const { plan, down } = await import("../dist/managed/cli.js");
-const { stopResources, values, docker, queryDump } =
+const { stopResources, values, docker, restoreFile, assertCompleteDump } =
   await import("../dist/managed/resources.js");
 // Same pinned image as smoke-resources.mjs (verify:app preflights it there).
 const image =
@@ -95,16 +95,45 @@ const backupsIn = async (dir) =>
     .filter((f) => /^backup-\d+\.sql$/.test(f))
     .sort((a, b) => Number(a.match(/\d+/)[0]) - Number(b.match(/\d+/)[0]));
 const container = (p) => `lizardtail-${p.id}-db`;
-// Restore a full-fidelity backup into a throwaway cluster and query it there.
-const restored = async (mainPlan, file, sql = CHECKSUM) =>
-  (await queryDump(mainPlan, file, sql)).trim();
-const appAcl = async (superUrl) =>
+// Restore a dump file the way db import does (into a test-owned scratch
+// database) and return its checksum.
+const restored = async (mainPlan, superUrl, file) => {
+  await assertCompleteDump(file);
+  await restoreFile(mainPlan, file, "smoke_restore");
+  const sum = await checksum(withDb(superUrl, "smoke_restore"));
+  await query(
+    withDb(superUrl, "postgres"),
+    "DROP DATABASE smoke_restore WITH (FORCE)",
+  );
+  return sum;
+};
+// A database's ACL as a sorted set of grantor>grantee:privilege[*] entries.
+const aclOf = async (superUrl, database) =>
   (
     await rows(
       withDb(superUrl, "postgres"),
-      "SELECT datacl::text FROM pg_database WHERE datname = 'app'",
+      `SELECT string_agg(x, ' ' ORDER BY x) FROM (
+         SELECT format('%s>%s:%s%s', a.grantor::regrole,
+                       CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END,
+                       a.privilege_type, CASE WHEN a.is_grantable THEN '*' ELSE '' END) x
+         FROM pg_database d, aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
+         WHERE d.datname = '${database}') s`,
     )
   )[0];
+// Database-level settings (ALTER DATABASE / ALTER ROLE IN DATABASE SET).
+const settingsOf = async (superUrl, database) =>
+  (
+    await rows(
+      withDb(superUrl, "postgres"),
+      `SELECT string_agg(format('%s:%s', CASE WHEN r.setrole = 0 THEN '*' ELSE r.setrole::regrole::text END, r.setconfig), ' ' ORDER BY 1)
+       FROM pg_db_role_setting r JOIN pg_database d ON d.oid = r.setdatabase WHERE d.datname = '${database}'`,
+    )
+  )[0];
+const lizardtailDatabases = async (superUrl) =>
+  rows(
+    withDb(superUrl, "postgres"),
+    "SELECT datname FROM pg_database WHERE datname ~ '^app_(prev|reset)_' ORDER BY datname",
+  );
 const execIn = (p, ...args) =>
   docker(p, ["exec", "-u", "postgres", container(p), "sh", "-c", ...args]);
 
@@ -237,7 +266,12 @@ CREATE OR REPLACE FUNCTION bump() RETURNS void LANGUAGE sql SECURITY DEFINER
   await query(withDb(mainUrl, "postgres"), [
     "ALTER DATABASE app SET work_mem = '8MB'",
     "CREATE ROLE smoke_app LOGIN PASSWORD 'smoke-app-password'",
-    "GRANT CONNECT ON DATABASE app TO smoke_app",
+    "CREATE ROLE smoke_delegate LOGIN PASSWORD 'smoke-delegate-password'",
+    // A delegated grant: smoke_delegate's CONNECT is granted by smoke_app.
+    "GRANT CONNECT ON DATABASE app TO smoke_app WITH GRANT OPTION",
+    "SET ROLE smoke_app",
+    "GRANT CONNECT ON DATABASE app TO smoke_delegate",
+    "RESET ROLE",
   ]);
   const appUrl = (() => {
     const x = new URL(mainUrl);
@@ -424,15 +458,30 @@ CREATE TABLE IF NOT EXISTS later (v text);
     "forked",
   );
 
-  // Main reset that fails at seed: fenced, journaled, pre-reset backup pinned.
+  // Main reset by swap-by-rename. A failing seed leaves main's original data
+  // untouched as app_prev_<ts>; --restore-previous puts it back.
   instances.push([reader, "reader"]);
   await ok(reader, "reader", "up");
   const readerUrl = await url(reader, "reader");
   for (const n of [1, 2, 3])
     await writeFile(path.join(mainPlan.dir, `backup-${n}.sql`), "old");
   await writeFile(path.join(mainPlan.dir, "import.sql"), "kept");
-  const aclBefore = await appAcl(mainUrl);
-  assert.match(aclBefore, /smoke_app=\w*c\w*\//);
+  await query(withDb(mainUrl, "postgres"), [
+    `ALTER DATABASE app SET search_path = "$user", public, "Odd Schema"`,
+    "ALTER ROLE smoke_app IN DATABASE app SET application_name = 'smoke app; x'",
+  ]);
+  const aclBefore = await aclOf(mainUrl, "app");
+  const settingsBefore = await settingsOf(mainUrl, "app");
+  assert.match(settingsBefore, /work_mem=8MB/);
+  assert.match(settingsBefore, /smoke_app:.*application_name/);
+  assert.match(aclBefore, /smoke_app>smoke_delegate:CONNECT/);
+  assert.match(aclBefore, /postgres>lizardtail_readonly:CONNECT/); // direct grant
+  const delegateUrl = (() => {
+    const x = new URL(appUrl);
+    x.username = "smoke_delegate";
+    x.password = "smoke-delegate-password";
+    return x.href;
+  })();
   const sleeping = query(readerUrl, "SELECT pg_sleep(120)", {
     timeoutMs: 300000,
   }).then(
@@ -446,70 +495,117 @@ CREATE TABLE IF NOT EXISTS later (v text);
   const pending = JSON.parse(
     await readFile(path.join(mainPlan.dir, "reset.json"), "utf8"),
   );
-  const pinned = path.basename(pending.backup);
-  assert.deepEqual(await backupsIn(mainPlan.dir), [
-    "backup-1.sql",
-    "backup-2.sql",
-    "backup-3.sql",
-    pinned,
-  ]);
-  assert.equal(pending.phase, "backed-up");
-  assert.equal(pending.verified, true);
+  const prevName = `app_prev_${pending.ts}`;
+  assert.equal(pending.phase, "migrating");
   assert.equal(pending.running, true);
-  assert.equal(pending.acl, aclBefore);
-  // The pinned backup restores with data, database settings, owners and ACLs.
-  assert.equal(await restored(mainPlan, pending.backup), mainSum);
-  assert.equal(
-    await restored(
-      mainPlan,
-      pending.backup,
-      "SELECT (SELECT array_to_string(setconfig, ',') FROM pg_db_role_setting WHERE setdatabase = (SELECT oid FROM pg_database WHERE datname = 'app') AND setrole = 0) || ' ' || (SELECT tableowner FROM pg_tables WHERE tablename = 'sample') || ' ' || has_table_privilege('lizardtail_readonly', 'sample', 'SELECT') || ' ' || has_database_privilege('smoke_app', 'app', 'CONNECT')",
-    ),
-    "work_mem=8MB postgres true true",
-  );
-  // Fenced: neither the shared login nor a role with a direct grant connects.
+  assert.deepEqual(await lizardtailDatabases(mainUrl), [prevName]);
+  // The original is untouched under its new name: data and exact ACL.
+  assert.equal(await checksum(withDb(mainUrl, prevName)), mainSum);
+  assert.equal(await aclOf(mainUrl, prevName), aclBefore);
+  // The new app is fenced: the shared login, a direct and a delegated grant.
   await denied(readerUrl, "SELECT 1", "28000");
   await denied(appUrl, "SELECT 1", "42501");
+  await denied(delegateUrl, "SELECT 1", "42501");
   await fails(/did not complete/, main, "main", "exec", "--", "true");
   await fails(/did not complete/, main, "main", "refresh");
-  await fails(/did not complete/, reader, "reader", "exec", "--", "true");
   await fails(/did not complete/, main, "main", "up");
-  // Crash between DROP and CREATE: the retry must recreate, not back up.
-  await query(withDb(mainUrl, "postgres"), "DROP DATABASE app WITH (FORCE)");
+  await fails(/did not complete/, reader, "reader", "exec", "--", "true");
+  // Neither import variant may overwrite the new app mid-reset.
+  const dumpFile = path.join(root, "import-me.sql");
+  const envFile = path.join(root, "import-me.env");
+  await writeFile(dumpFile, "-- nothing\n");
+  await writeFile(envFile, `DATABASE_URL=${appUrl}\n`);
+  await fails(
+    /did not complete/,
+    main,
+    "main",
+    "db",
+    "import",
+    "--source-dump-file",
+    dumpFile,
+  );
+  await fails(
+    /did not complete/,
+    main,
+    "main",
+    "db",
+    "import",
+    "--source-env-file",
+    envFile,
+  );
+  // Crash between the two renames: no app, the fresh database still under
+  // its reset name. The rerun swaps it in, and seed fails again.
+  const freshName = `app_reset_${pending.ts}`;
+  await query(
+    withDb(mainUrl, "postgres"),
+    `ALTER DATABASE app RENAME TO ${freshName}`,
+  );
+  await writeFile(
+    path.join(mainPlan.dir, "reset.json"),
+    JSON.stringify({ ...pending, phase: "created" }),
+  );
   await fails(/Fix the cause and rerun/, main, "main", "db", "reset");
-  assert.deepEqual(await backupsIn(mainPlan.dir), [
-    "backup-1.sql",
-    "backup-2.sql",
-    "backup-3.sql",
-    pinned,
-  ]);
-  await rm(failSeed);
-  const resumed = await ok(main, "main", "db", "reset");
-  assert.match(resumed.stderr, /Resuming the interrupted reset/);
-  assert.deepEqual(await backupsIn(mainPlan.dir), [pinned]); // keepBackups: 1
-  assert.equal(await restored(mainPlan, pending.backup), mainSum);
-  assert.equal(await appAcl(mainUrl), aclBefore); // exact ACL, direct grant back
+  assert.deepEqual(await lizardtailDatabases(mainUrl), [prevName]);
+  assert.equal(await checksum(withDb(mainUrl, prevName)), mainSum);
+  // Abort: the original comes back exactly; this reset's database is dropped.
+  const aborted = await ok(main, "main", "db", "reset", "--restore-previous");
+  assert.match(aborted.stderr, /Restored main's previous database/);
+  assert.deepEqual(await lizardtailDatabases(mainUrl), []);
+  assert.equal(await checksum(mainUrl), mainSum);
+  assert.equal(await aclOf(mainUrl, "app"), aclBefore);
   assert.deepEqual(await rows(appUrl, "SELECT 1"), ["1"]);
+  assert.deepEqual(await rows(delegateUrl, "SELECT 1"), ["1"]);
+  await ok(reader, "reader", "exec", "--", "true");
+  assert.deepEqual(await rows(readerUrl, values_), ["main-data"]);
+
+  // A successful reset: fresh app, original kept as the previous database
+  // with its ACL, the delegated grant replayed by its original grantor.
+  await rm(failSeed);
+  await ok(main, "main", "db", "reset");
+  const [previous] = await lizardtailDatabases(mainUrl);
+  assert.match(previous, /^app_prev_\d+$/);
+  assert.equal(await checksum(withDb(mainUrl, previous)), mainSum);
+  assert.deepEqual(await rows(mainUrl, values_), ["seeded"]);
+  assert.equal(await aclOf(mainUrl, "app"), aclBefore);
+  assert.equal(await aclOf(mainUrl, previous), aclBefore);
+  assert.equal(await settingsOf(mainUrl, "app"), settingsBefore);
+  assert.equal(await settingsOf(mainUrl, previous), settingsBefore);
+  assert.deepEqual(await rows(delegateUrl, "SELECT 1"), ["1"]);
+  // keepBackups: 1 keeps the reset's extra dump only; it restores like an import.
+  const backups = await backupsIn(mainPlan.dir);
+  assert.equal(backups.length, 1);
+  const pinned = backups[0];
+  assert.equal(
+    await restored(mainPlan, mainUrl, path.join(mainPlan.dir, pinned)),
+    mainSum,
+  );
   assert.equal(
     await readFile(path.join(mainPlan.dir, "import.sql"), "utf8"),
     "kept",
   );
-  assert.deepEqual(await rows(mainUrl, values_), ["seeded"]);
   await ok(reader, "reader", "exec", "--", "true");
   assert.deepEqual(await rows(readerUrl, values_), ["seeded"]);
   await denied(readerUrl, rw("INSERT INTO sample (value) VALUES ('x')"));
   await denied(readerUrl, rw("SELECT bump2()"));
   assert.deepEqual(await rows(forkUrl, values_), ["feature-data"]);
-  // Crash after the fence was lifted but before the journal was removed: the
-  // rerun only cleans up and never drops main again.
+
+  // Crash after the ACL was replayed but before the journal was removed: the
+  // rerun only cleans up and never drops or renames anything.
   await query(mainUrl, "INSERT INTO sample (value) VALUES ('after-reset')");
+  const ids = await rows(
+    withDb(mainUrl, "postgres"),
+    `SELECT oid FROM pg_database WHERE datname IN ('app', '${previous}') ORDER BY datname = 'app' DESC`,
+  );
   await writeFile(
     path.join(mainPlan.dir, "reset.json"),
     JSON.stringify({
-      ...pending,
+      kind: "reset",
       phase: "unfenced",
+      at: new Date().toISOString(),
+      ts: Number(previous.slice("app_prev_".length)),
       running: false,
-      acl: await appAcl(mainUrl),
+      resetOid: Number(ids[0]),
+      appOid: Number(ids[1]),
     }),
   );
   await fails(/did not complete/, main, "main", "up");
@@ -519,7 +615,23 @@ CREATE TABLE IF NOT EXISTS later (v text);
     /Resuming the interrupted reset at phase unfenced/,
   );
   assert.deepEqual(await rows(mainUrl, values_), ["after-reset", "seeded"]);
+  assert.deepEqual(await lizardtailDatabases(mainUrl), [previous]);
   await query(mainUrl, "DELETE FROM sample WHERE value = 'after-reset'");
+
+  // After a completed reset, --restore-previous swaps without dropping: the
+  // seeded database becomes a newer previous one and can be swapped back.
+  await ok(main, "main", "db", "reset", "--restore-previous");
+  assert.equal(await checksum(mainUrl), mainSum);
+  assert.equal(await aclOf(mainUrl, "app"), aclBefore);
+  assert.equal((await lizardtailDatabases(mainUrl)).length, 1);
+  await ok(reader, "reader", "exec", "--", "true");
+  assert.deepEqual(await rows(readerUrl, values_), ["main-data"]);
+  await ok(main, "main", "db", "reset", "--restore-previous");
+  assert.deepEqual(await rows(mainUrl, values_), ["seeded"]);
+  assert.equal(
+    await checksum(withDb(mainUrl, (await lizardtailDatabases(mainUrl))[0])),
+    mainSum,
+  );
 
   // Finishing an unforked feature: main updated and backed up, nothing to drop.
   git(main, "worktree", "add", "-b", "integrate", merger);
@@ -551,9 +663,11 @@ CREATE TABLE IF NOT EXISTS later (v text);
   assert.equal(afterFinish.length, 1);
   assert.notEqual(afterFinish[0], pinned);
   assert.equal(
-    await restored(mainPlan, path.join(mainPlan.dir, afterFinish[0])),
+    await restored(mainPlan, mainUrl, path.join(mainPlan.dir, afterFinish[0])),
     await checksum(mainUrl),
   );
+  // Retention (keepBackups: 1) also keeps just one previous database.
+  assert.equal((await lizardtailDatabases(mainUrl)).length, 1);
   assert.notEqual((await lt(reader, "reader", "up")).code, 0);
   // Finish is terminal: a repeat returns early without rewriting the journal.
   const finishJournal = await readFile(
@@ -588,7 +702,7 @@ CREATE TABLE IF NOT EXISTS later (v text);
   await fails(/finished/, feature, "feature", "db", "fork");
   await fails(/finished/, feature, "feature", "exec", "--", "true");
   console.log(
-    "PASS: shared read-only access enforced by privilege (routines, large objects, temp, column and MAINTAIN grants, pg_authid, other databases, hba errors; no plaintext in server or service logs), main refresh drains readers, fork with exact non-ASCII clone, journaled reset (fence incl. direct grants, failed seed, dropped database and post-unfence crash recover; pinned full-fidelity backup restores data, settings, owners and ACLs), opt-in retention, unforked, forked and repeated finish",
+    "PASS: shared read-only access enforced by privilege (routines, large objects, temp, column and MAINTAIN grants, pg_authid, other databases, hba errors; no plaintext in server or service logs), main refresh drains readers, fork with exact non-ASCII clone, swap-by-rename reset (original kept intact with its ACL; fenced new app incl. direct and delegated grants; failed seed, mid-swap and post-unfence crashes recover; abort and completed --restore-previous; delegated ACL replayed by its grantor, database and per-role settings carried over; extra dump restores like an import), opt-in retention of backups and previous databases, unforked, forked and repeated finish",
   );
 } catch (error) {
   journeyError = error;

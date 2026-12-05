@@ -17,15 +17,19 @@
 - **Fork**: `lizardtail db fork`, the explicit creation of a shared feature's
   private database copy from main; afterwards the feature is **forked** and
   behaves like a copy-mode feature.
-- **Main reset**: `lizardtail db reset --instance main`; fences main, backs it up,
-  recreates its database empty, migrates and runs `database.seed`. Its journal
-  `reset.json` marks a **pending reset** and records the phase (`fencing`,
-  `backed-up`, `seeded`, `unfenced`) a rerun resumes from.
-- **Fence**: during a main reset, `app` accepts no non-superuser connections:
-  the read-only login is disabled and `CONNECT` is revoked from every
-  non-superuser grantee until the journaled ACL is restored.
+- **Main reset**: `lizardtail db reset --instance main`; creates a fenced empty
+  database, swaps it in for `app` by rename, migrates and runs `database.seed`.
+  Its journal `reset.json` marks a **pending reset** and records the phase
+  (`prepared`, `created`, `swapped`, `migrating`, `seeded`, `unfenced`) a rerun
+  resumes from. `--restore-previous` aborts it or undoes a completed one.
+- **Previous database**: `app_prev_<ts>` (SQLite: `backup-<ts>.sqlite`), main's
+  database as it was before a reset or a restore swap; the reset's real backup.
+- **Fence**: the new database during a main reset accepts no non-superuser
+  connections (`CONNECT` revoked from `PUBLIC` and the owner, the read-only
+  login disabled) until it gets the previous database's ACL.
 - **Automatic backup**: a `backup-<ms>.sql`/`.sqlite` file written to main's state
-  directory by `finish` and main reset. Kept unless `database.keepBackups` is set.
+  directory by `finish` and main reset. Kept unless `database.keepBackups` is set,
+  which also limits previous databases.
   `import.sql` is not an automatic backup.
 - **Endpoint**: a named ordered set of HTTP routes to services, with its own origin
   and gateway port. Exposure can be a named Tailscale Service, host HTTPS port or

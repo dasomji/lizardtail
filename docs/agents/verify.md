@@ -102,12 +102,16 @@ The runner builds this checkout's `dist` and invokes, in order:
    login; the password never appears in the statement log, `lizardtail logs` or
    the service journal. Refreshing main ends a reader's session and its update
    command asserts no reader is enabled or connected. `db migrate` asks for a
-   fork; `db fork` restarts the feature on an exact non-ASCII copy. A failed
-   `db reset` fences a role with a direct `CONNECT` grant, its pinned backup
-   restores data, database settings, owners and ACLs in a throwaway cluster; a
-   dropped database resumes without a new backup, the exact ACL comes back,
-   `keepBackups` applies only after success, and a journal left at `unfenced`
-   resumes without dropping main. Unforked and forked features finish, a repeated
+   fork; `db fork` restarts the feature on an exact non-ASCII copy. A `db reset`
+   whose seed fails keeps the original as `app_prev_<ts>` with its exact data,
+   ACL and settings, fences the new `app` against the reader, a direct and a
+   delegated grant, and refuses `exec`, `refresh`, `up` and both `db import`
+   variants; a crash between the two renames resumes; `--restore-previous`
+   aborts it exactly. A successful reset replays the delegated grant by its
+   grantor and carries database and per-role settings, its extra dump restores
+   like an import, `keepBackups` limits both files and previous databases, a
+   journal left at `unfenced` resumes without dropping or renaming, and
+   `--restore-previous` after completion swaps back and forth. Unforked and forked features finish, a repeated
    finish leaves its journal unchanged and a finished feature cannot fork.
 
 Fixtures use temporary state/host config outside the checkout, exposure `none`

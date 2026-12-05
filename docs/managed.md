@@ -27,24 +27,28 @@ lizardtail down                       # retains data and URL reservations
 lizardtail finish --pr 123            # merged exact head, clean feature and main required
 ```
 
-`lizardtail db reset --instance main` rebuilds main from `database.seed`. It first
-journals `reset.json` (main's database ACL and owner, whether its preview was
-running), then stops the preview and fences `app`: the read-only login is
-disabled, `CONNECT` is revoked from every non-superuser grantee and Lizardtail
-waits until no client session remains. It writes a full-fidelity backup
-(`pg_dump --create`: owners, ACLs, database settings, plus a closing block that
-restores the pre-fence database ACL) and proves it restores in a throwaway
-cluster inside main's container. Only then does it drop and recreate the database
-(connections disallowed until `CONNECT` is revoked), migrate and seed as the
-superuser, restore the journaled ACL, re-enable shared readers and restart main if
-it was running. A failure before the drop puts main back as it was. A failure
-after it keeps `reset.json`: features neither connect nor fork, main's `up`,
-`exec`, `refresh`, `db migrate` and `finish` refuse, and nothing is pruned.
-Rerunning `db reset` resumes from the recorded phase, never backs up the empty or
-partial database and never drops main again once the seed completed; the
-pre-reset backup stays pinned. Forks are independent and unaffected. To restore a
-backup by hand, stop main, drop `app` as `postgres`, and feed the file to
-`psql -U postgres -d postgres` in main's container.
+`lizardtail db reset --instance main` rebuilds main from `database.seed`
+without destroying its data. It stops main's preview, disables the shared login
+and waits until no session remains, writes an extra plain dump, and creates a
+fresh database next to `app` that no non-superuser can connect to. It then
+renames `app` to `app_prev_<ts>` (main's **previous database**, the real backup),
+renames the fresh database to `app`, runs `database.migrate` and `database.seed`
+as the superuser, gives `app` the previous database's ACL (grantors preserved)
+and database-level settings, re-enables shared readers and restarts main if it
+was running. Every step is journaled in `reset.json`. While it exists, features
+neither connect nor fork; main's `up`, `exec`, `refresh`, `db migrate`,
+`db import` and `finish` refuse; and nothing is pruned. Rerunning `db reset`
+resumes; a failed migrate or seed is retried on a fresh database, and a rerun
+only ever drops a database this reset created.
+
+`lizardtail db reset --instance main --restore-previous` puts main's previous
+database back. On a pending reset it aborts it: this reset's new database is
+dropped and `app_prev_<ts>` renamed back to `app`, with its data, ACL and
+settings untouched. After a completed reset it swaps the newest previous
+database in and keeps the current one as a newer `app_prev_<ts>`, so the swap
+can be repeated and nothing is dropped. SQLite main works the same way with
+files: the previous database is `backup-<ts>.sqlite` next to `database.sqlite`.
+Forks are independent and unaffected.
 
 Shared read-only mode protects main against accidental writes from unforked
 features and against data loss during reset, finish and retention. It does not
@@ -90,9 +94,11 @@ worktrees. Its journal is `finish.json` in the instance state directory. If main
 fails, feature resources remain. Review main in the browser before removing the
 feature worktree. An unforked shared feature has no database to remove. Backups
 are streamed to a private temporary file, checked to end with pg_dump's completion
-footer and renamed into place. They are kept indefinitely unless `database.keepBackups`
-is set (`.sqlite` backups follow the same setting); `import.sql` is never
-pruned. Lizardtail redacts the shared read-only password from its own errors,
+footer and renamed into place. They are plain SQL (`--no-owner --no-acl`) and load
+with `db import --source-dump-file` into an uninitialized main; `pg_dump --create`
+dumps are refused with a message. Backups and previous databases are kept
+indefinitely unless `database.keepBackups` is set (`.sqlite` backups follow the
+same setting); `import.sql` is never pruned. Lizardtail redacts the shared read-only password from its own errors,
 `status`, `doctor`, `logs` and the captured output of shared features'
 services; output of an explicit `lizardtail exec` is passed through unchanged. Lizardtail 0.2.0 and earlier decoded dump
 output chunk by chunk, so their `backup-*.sql` files, feature clones, and both

@@ -128,7 +128,8 @@ export async function run(
           ? resolve(Buffer.concat(out).toString("utf8"))
           : reject(
               Error(
-                `${cmd} failed (${code}): ${Buffer.concat(err).toString("utf8").slice(-2000)}`,
+                // Redact the whole output first: truncating could cut a secret in half.
+                `${cmd} failed (${code}): ${redact(Buffer.concat(err).toString("utf8")).slice(-2000)}`,
               ),
             );
       });
@@ -139,9 +140,14 @@ export async function run(
     await stdout?.close();
   }
 }
+const known = new Set<string>();
+/** Secrets this process must never print (shared read-only passwords). */
+export function rememberSecrets(secrets: string[]) {
+  for (const s of secrets) if (s) known.add(s);
+}
 /** Replace every occurrence of each secret (diagnostics, logs, status). */
-export function redact(text: string, secrets: string[]) {
-  for (const secret of secrets)
+export function redact(text: string, secrets: string[] = []) {
+  for (const secret of [...secrets, ...known])
     if (secret.length >= 8) text = text.split(secret).join("[redacted]");
   return text;
 }

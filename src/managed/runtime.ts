@@ -6,7 +6,15 @@ import { parseEnv } from "node:util";
 import { order, expand } from "./config.js";
 import { StringDecoder } from "node:string_decoder";
 import type { Readable, Writable } from "node:stream";
-import { run, json, atomic, free, redact, type Plan } from "./system.js";
+import {
+  run,
+  json,
+  atomic,
+  free,
+  redact,
+  rememberSecrets,
+  type Plan,
+} from "./system.js";
 import { values, databaseState } from "./resources.js";
 import { bridgeFor, startBridge, stopBridges, type Bridge } from "./bridge.js";
 export interface Runtime {
@@ -188,6 +196,9 @@ export async function worker(file: string) {
     endpoints: {},
   };
   const rtFile = path.join(p.dir, "runtime.json");
+  // Supervisor errors can quote service output: redacted before they are stored.
+  const saveRuntime = () =>
+    atomic(rtFile, rt.error ? { ...rt, error: redact(rt.error) } : rt);
   let stopping = false;
   let resolveStop!: () => void;
   const stopped = new Promise<void>((r) => (resolveStop = r));
@@ -221,7 +232,7 @@ export async function worker(file: string) {
         } catch {}
     }
     if (rt.status !== "failed") rt.status = "stopped";
-    await atomic(rtFile, rt);
+    await saveRuntime();
     resolveStop();
   }
   process.once("SIGTERM", () => void stop());
@@ -232,6 +243,7 @@ export async function worker(file: string) {
     (await databaseState(p)) === "shared-readonly"
       ? [(await values(p))["database.password"]].filter(Boolean)
       : [];
+  rememberSecrets(secrets);
   const start = (
     cmd: string,
     args: string[],
@@ -259,7 +271,7 @@ export async function worker(file: string) {
     });
     return c;
   };
-  await atomic(rtFile, rt);
+  await saveRuntime();
   try {
     for (const n of order(p.project)) {
       if (stopping) throw Error("Startup interrupted");
@@ -311,7 +323,7 @@ export async function worker(file: string) {
       if (p.host.exposure !== "none")
         rt.bridges.push(bridgeFor(p, k, rt.generation, socket));
     }
-    await atomic(rtFile, rt);
+    await saveRuntime();
     const cfg = path.join(p.dir, "caddy.json");
     await atomic(cfg, caddyConfig(p, sockets));
     await run(p.host.caddy, ["validate", "--config", cfg]);
@@ -378,7 +390,7 @@ export async function worker(file: string) {
     }
     if (stopping) throw Error("Startup interrupted");
     rt.status = "ready";
-    await atomic(rtFile, rt);
+    await saveRuntime();
     console.log(
       JSON.stringify({
         status: "ready",
@@ -432,7 +444,7 @@ export async function worker(file: string) {
   } catch (e) {
     rt.status = "failed";
     rt.error = String(e);
-    console.error(rt.error);
+    console.error(redact(rt.error));
     await stop();
   }
   if (rt.status === "failed") process.exitCode = 1;

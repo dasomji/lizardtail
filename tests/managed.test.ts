@@ -336,7 +336,7 @@ test("backup retention keeps the newest automatic backups and never import.sql",
     await rm(dir, { recursive: true, force: true });
   }
 });
-test("read-only setup sends only a SCRAM verifier, grants explicit reads and enables LOGIN last", async () => {
+test("read-only setup sends only a SCRAM verifier, grants explicit reads and enables LOGIN only in a separate final step", async () => {
   const {
     setupSql,
     scramVerifier,
@@ -346,6 +346,7 @@ test("read-only setup sends only a SCRAM verifier, grants explicit reads and ena
     HBA_CHECK_SQL,
     HBA_SCRIPT,
     HBA_RESTORE_SCRIPT,
+    ENABLE_SQL,
   } = await import("../src/managed/readonly.js");
   const password = "ab".repeat(24);
   // The verifier for a fixed salt matches an independent SCRAM derivation.
@@ -372,12 +373,21 @@ test("read-only setup sends only a SCRAM verifier, grants explicit reads and ena
   assert.match(sql, /REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC/);
   assert.match(sql, /lo_create\(oid\)/);
   assert.match(sql, /p\.prosecdef/);
-  // Fail closed: LOGIN is the last statement of the validated transaction.
-  assert.deepEqual(sql.trim().split("\n").slice(-2), [
+  // Setup never enables LOGIN; ENABLE_SQL (run after the hba probes)
+  // re-validates and sets LOGIN as the last statement of its transaction.
+  assert.doesNotMatch(sql, /lizardtail_readonly LOGIN|WITH LOGIN/);
+  assert.match(sql, /NOLOGIN/);
+  assert.match(sql, /GRANT CONNECT ON DATABASE %I TO lizardtail_readonly/);
+  assert.deepEqual(ENABLE_SQL.trim().split("\n").slice(-2), [
     "ALTER ROLE lizardtail_readonly LOGIN;",
     "COMMIT;",
   ]);
-  assert.ok(sql.indexOf(validateSql) < sql.indexOf("LOGIN;\nCOMMIT"));
+  assert.ok(ENABLE_SQL.indexOf(validateSql) < ENABLE_SQL.indexOf("LOGIN;"));
+  assert.ok(ENABLE_SQL.indexOf(HBA_CHECK_SQL) < ENABLE_SQL.indexOf("LOGIN;"));
+  assert.match(
+    validateSql,
+    /relkind IN \('r', 'p', 'v', 'm', 'f'\) AND has_table_privilege\(\$1, c\.oid, 'MAINTAIN'\)/,
+  );
   assert.match(SUSPEND_SQL, /ALTER ROLE lizardtail_readonly NOLOGIN/);
   for (const check of [
     "has_any_column_privilege(r, c.oid, 'UPDATE')",
@@ -390,7 +400,7 @@ test("read-only setup sends only a SCRAM verifier, grants explicit reads and ena
     assert.ok(validateSql.includes(check), check);
   // The hba check runs inside the same transaction, before LOGIN, and orders
   // rules across include files (rule_number) on PostgreSQL 16+.
-  assert.ok(sql.indexOf(HBA_CHECK_SQL) < sql.indexOf("LOGIN;\nCOMMIT"));
+  assert.ok(sql.includes(HBA_CHECK_SQL));
   assert.match(HBA_CHECK_SQL, /ORDER BY rule_number/);
   assert.match(HBA_CHECK_SQL, /file_name = current_setting\('hba_file'\)/);
   assert.match(HBA_CHECK_SQL, /error IS NOT NULL/);
@@ -616,26 +626,29 @@ test("shared read-only features refuse migrate until forked and report shared/fo
     await rm(temp, { recursive: true, force: true });
   }
 });
-test("main reset resumes from a crash between any two steps without losing data, the backup or access", async () => {
-  const { runReset } = await import("../src/managed/reset.js");
-  const ORIGINAL = "{=Tc/postgres,postgres=CTc/postgres,app=c/postgres}";
-  const FENCED = "{postgres=CTc/postgres}";
+test("main reset by swap-by-rename recovers from a crash between any two steps and never drops main's data", async () => {
+  const { runReset, restorePrevious } = await import("../src/managed/reset.js");
+  const ORIGINAL_ACL = "{=Tc/owner,owner=CTc/owner,app=c/owner}";
+  type Db = { oid: number; data: string; acl: string };
   type World = {
     journal: any;
-    data: "original" | "empty" | "migrated" | "seeded";
-    acl: string;
+    dbs: Record<string, Db>;
+    nextOid: number;
     running: boolean;
-    backups: string[];
+    drops: number[];
     calls: string[];
+    clock: number;
   };
   const fresh = (): World => ({
     journal: null,
-    data: "original",
-    acl: ORIGINAL,
+    dbs: { app: { oid: 1, data: "original", acl: ORIGINAL_ACL } },
+    nextOid: 100,
     running: true,
-    backups: [],
+    drops: [],
     calls: [],
+    clock: 1000,
   });
+  const realNow = Date.now;
   // `crashAt` stops the run for good before that step (the process died).
   const ops = (w: World, crashAt = -1, failing?: string) => {
     let n = 0;
@@ -662,103 +675,195 @@ test("main reset resumes from a crash between any two steps without losing data,
         stop: step("stop", () => void (w.running = false)),
         start: step("start", () => void (w.running = true)),
         startDatabase: step("startDatabase", () => {}),
-        access: step("access", () => ({ acl: w.acl, owner: "postgres" })),
-        fence: step("fence", () => void (w.acl = FENCED)),
+        names: (ts: number) => ({
+          app: "app",
+          prev: `app_prev_${ts}`,
+          reset: `app_reset_${ts}`,
+        }),
+        catalog: step("catalog", () =>
+          Object.fromEntries(
+            Object.entries(w.dbs).map(([k, v]) => [
+              k,
+              { oid: v.oid, shape: "s" },
+            ]),
+          ),
+        ),
+        previous: step("previous", () =>
+          Object.keys(w.dbs)
+            .filter((k) => k.startsWith("app_prev_"))
+            .sort()
+            .at(-1),
+        ),
+        quiesce: step("quiesce", () => {}),
         backup: step("backup", () => {
-          // Only ever a backup of the original data, never of a partial reset.
-          assert.equal(w.data, "original");
-          w.backups.push(`backup-${w.backups.length}`);
-          return w.backups.at(-1);
+          assert.equal(w.dbs.app.data, "original");
+          return "backup-1.sql";
         }),
-        exists: step("exists", (f: string) => w.backups.includes(f)),
-        recreate: step("recreate", () => {
-          assert.equal(w.acl, FENCED);
-          w.data = "empty";
+        create: step("create", (name: string) => {
+          assert.ok(!w.dbs[name]);
+          w.dbs[name] = { oid: w.nextOid++, data: "empty", acl: "{}" };
+          return w.dbs[name].oid;
         }),
-        migrate: step("migrate", () => void (w.data = "migrated")),
+        drop: step("drop", (name: string, oid: number) => {
+          assert.equal(w.dbs[name]?.oid, oid);
+          w.drops.push(oid);
+          delete w.dbs[name];
+        }),
+        rename: step("rename", (from: string, to: string) => {
+          assert.ok(w.dbs[from] && !w.dbs[to], `${from} -> ${to}`);
+          w.dbs[to] = w.dbs[from];
+          delete w.dbs[from];
+        }),
+        migrate: step("migrate", () => {
+          assert.equal(w.dbs.app.data, "empty");
+          w.dbs.app.data = "migrated";
+        }),
         seed: step("seed", () => {
-          assert.equal(w.data, "migrated");
-          w.data = "seeded";
+          assert.equal(w.dbs.app.data, "migrated");
+          w.dbs.app.data = "seeded";
         }),
         mark: step("mark", () => {}),
-        unfence: step("unfence", (acl: string | null) => void (w.acl = acl!)),
+        copyAccess: step("copyAccess", (from: string, to: string) => {
+          w.dbs[to].acl = w.dbs[from].acl;
+        }),
         retention: step("retention", () => {}),
         revalidate: step("revalidate", () => {}),
         log: () => {},
       },
     };
   };
-  const clean = fresh();
-  await runReset(ops(clean).ops);
-  assert.deepEqual(
-    { ...clean, calls: undefined },
-    {
-      journal: null,
-      data: "seeded",
-      acl: ORIGINAL,
-      running: true,
-      backups: ["backup-0"],
-      calls: undefined,
-    },
-  );
-  let afterUnfence = false;
-  for (let at = 0; at < clean.calls.length; at++) {
-    const w = fresh();
-    const first = ops(w, at);
-    void runReset(first.ops);
-    await first.crash;
-    const phase = w.journal?.phase;
-    const step = clean.calls[at];
-    if (step === "clear" && phase === "unfenced") afterUnfence = true;
-    if (!w.journal && w.data === "seeded") {
-      // Crashed after the journal was removed: the reset is complete and a
-      // rerun would be a new reset; only retention/restart were left.
-      assert.equal(w.acl, ORIGINAL);
-      assert.ok(["retention", "start"].includes(step), step);
-      continue;
+  Date.now = () => 1000;
+  try {
+    const clean = fresh();
+    await runReset(ops(clean).ops);
+    assert.deepEqual(clean.dbs, {
+      app: { oid: 100, data: "seeded", acl: ORIGINAL_ACL },
+      app_prev_1000: { oid: 1, data: "original", acl: ORIGINAL_ACL },
+    });
+    assert.equal(clean.journal, null);
+    assert.equal(clean.running, true);
+    const finalState = (w: World, where: string) => {
+      // The original database is never dropped and keeps its data and ACL.
+      assert.ok(!w.drops.includes(1), where);
+      const original = Object.values(w.dbs).find((d) => d.oid === 1);
+      assert.deepEqual(
+        original && { ...original },
+        {
+          oid: 1,
+          data: "original",
+          acl: ORIGINAL_ACL,
+        },
+        where,
+      );
+      assert.ok(
+        !Object.keys(w.dbs).some((k) => k.startsWith("app_reset_")),
+        where,
+      );
+      assert.equal(w.journal, null, where);
+      assert.equal(w.running, true, where);
+    };
+    let afterUnfence = false;
+    for (let at = 0; at < clean.calls.length; at++) {
+      for (const recovery of ["resume", "restore"] as const) {
+        const w = fresh();
+        const first = ops(w, at);
+        void runReset(first.ops);
+        await first.crash;
+        const phase = w.journal?.phase;
+        const step = clean.calls[at];
+        const where = `crash before step ${at} (${step}, phase ${phase}), ${recovery}`;
+        if (step === "clear" && phase === "unfenced") afterUnfence = true;
+        if (!w.journal && w.dbs.app.data === "seeded") {
+          // Crashed after the journal was removed: the reset is complete.
+          assert.ok(["retention", "start"].includes(step), where);
+          continue;
+        }
+        if (!w.journal) {
+          // Crashed before the journal was written: nothing changed.
+          assert.deepEqual(Object.keys(w.dbs), ["app"], where);
+          continue;
+        }
+        w.calls = [];
+        if (recovery === "resume") {
+          await runReset(ops(w).ops);
+          finalState(w, where);
+          assert.equal(w.dbs.app.data, "seeded", where);
+          assert.equal(w.dbs.app.acl, ORIGINAL_ACL, where);
+          // Once seeded, recovery never drops anything again.
+          if (phase === "seeded" || phase === "unfenced")
+            assert.ok(!w.calls.includes("drop"), where);
+        } else {
+          await restorePrevious(ops(w).ops);
+          finalState(w, where);
+          assert.deepEqual(Object.keys(w.dbs), ["app"], where);
+          assert.equal(w.dbs.app.oid, 1, where);
+        }
+      }
     }
-    w.calls = [];
-    await runReset(ops(w).ops);
-    const where = `crash before step ${at} (${step}, phase ${phase})`;
-    assert.equal(w.journal, null, where);
-    assert.equal(w.data, "seeded", where);
-    assert.equal(w.acl, ORIGINAL, where);
-    assert.equal(w.running, true, where);
-    assert.ok(w.backups.length >= 1, where);
-    // Once the data is final, recovery never drops the database again.
-    if (phase === "seeded" || phase === "unfenced")
-      assert.ok(!w.calls.includes("recreate"), where);
-    // After the verified backup is journaled, recovery never takes another.
-    if (phase && phase !== "fencing")
-      assert.ok(!w.calls.includes("backup"), where);
+    assert.ok(afterUnfence, "crash after unfence, before journal removal");
+
+    // A failure before anything is renamed drops only this reset's database.
+    const failed = fresh();
+    await assert.rejects(
+      runReset(ops(failed, -1, "rename").ops),
+      /did not finish; main's previous data is intact/,
+    );
+    const early = fresh();
+    await assert.rejects(
+      runReset(ops(early, -1, "backup").ops),
+      /stopped before changing main/,
+    );
+    assert.deepEqual(early.dbs, {
+      app: { oid: 1, data: "original", acl: ORIGINAL_ACL },
+    });
+    assert.equal(early.journal, null);
+    assert.equal(early.running, true);
+
+    // A failed seed keeps the journal; the rerun rebuilds a fresh database.
+    const seedFails = fresh();
+    await assert.rejects(
+      runReset(ops(seedFails, -1, "seed").ops),
+      /Fix the cause and rerun/,
+    );
+    assert.equal(seedFails.journal.phase, "migrating");
+    assert.equal(seedFails.dbs.app.data, "migrated");
+    assert.equal(seedFails.dbs.app_prev_1000.oid, 1);
+    await runReset(ops(seedFails).ops);
+    finalState(seedFails, "after failed seed");
+    assert.deepEqual(seedFails.drops, [100]);
+    assert.equal(seedFails.dbs.app.data, "seeded");
+
+    // After a completed reset, restore-previous swaps without dropping: the
+    // seeded database is kept as a newer previous database.
+    Date.now = () => 2000;
+    const done = structuredClone(clean);
+    done.calls = [];
+    await restorePrevious(ops(done).ops);
+    assert.deepEqual(done.dbs, {
+      app: { oid: 1, data: "original", acl: ORIGINAL_ACL },
+      app_prev_2000: { oid: 100, data: "seeded", acl: ORIGINAL_ACL },
+    });
+    assert.deepEqual(done.drops, []);
+    // A crash in that restore resumes from its own journal.
+    let resumedRestores = 0;
+    for (let at = 0; ; at++) {
+      const w = structuredClone(clean);
+      const first = ops(w, at);
+      let finished = false;
+      void restorePrevious(first.ops).then(() => (finished = true));
+      await Promise.race([first.crash, new Promise((r) => setTimeout(r, 20))]);
+      if (finished) break;
+      if (w.journal) await restorePrevious(ops(w).ops);
+      else continue;
+      resumedRestores++;
+      assert.equal(w.dbs.app.oid, 1, `restore crash at ${at}`);
+      assert.deepEqual(w.drops, []);
+      assert.equal(w.journal, null);
+    }
+    assert.ok(resumedRestores >= 3, String(resumedRestores));
+  } finally {
+    Date.now = realNow;
   }
-  assert.ok(afterUnfence, "crash after unfence, before journal removal");
-
-  // A failed backup (before anything destructive) restores the original state.
-  const failed = fresh();
-  await assert.rejects(
-    runReset(ops(failed, -1, "backup").ops),
-    /stopped before changing data; main's original access is restored/,
-  );
-  assert.equal(failed.journal, null);
-  assert.equal(failed.acl, ORIGINAL);
-  assert.equal(failed.running, true);
-  assert.equal(failed.data, "original");
-
-  // A failed seed keeps the fence and the pinned backup for a resume.
-  const seedFails = fresh();
-  await assert.rejects(
-    runReset(ops(seedFails, -1, "seed").ops),
-    /pre-reset backup backup-0 is kept/,
-  );
-  assert.equal(seedFails.journal.phase, "backed-up");
-  assert.equal(seedFails.journal.verified, true);
-  assert.equal(seedFails.journal.acl, ORIGINAL);
-  assert.equal(seedFails.journal.running, true);
-  assert.equal(seedFails.acl, FENCED);
-  // The pinned backup must still exist before anything is dropped again.
-  seedFails.backups = [];
-  await assert.rejects(runReset(ops(seedFails).ops), /backup-0 is missing/);
 });
 test("dump completeness requires the footer at the end, not just somewhere in the data", async () => {
   const { assertCompleteDump, importDump } =
@@ -817,22 +922,40 @@ test("dump completeness requires the footer at the end, not just somewhere in th
       project: { database: { kind: "postgres", migrate: ["true"] } },
     } as any;
     await assert.rejects(importDump(main, truncated), /complete plain SQL/);
-    // A reset backup's Lizardtail trailer must be complete too.
-    const trailer =
-      "\n-- Lizardtail: restore app's database ACL from before the reset fence\nDO $$ BEGIN END $$;\n";
-    const full =
-      head + restricted(key) + body + footer + `\\unrestrict ${key}\n`;
-    await assertCompleteDump(
-      await write(
-        "trailer.sql",
-        full + trailer + "-- Lizardtail backup complete\n",
-      ),
-    );
+    // CRLF line ends are accepted by the check (bytes untouched).
+    const crlf = (
+      head +
+      restricted(key) +
+      body +
+      footer +
+      `\\unrestrict ${key}\n`
+    ).replace(/\n/g, "\r\n");
+    const crlfFile = await write("crlf.sql", crlf);
+    await assertCompleteDump(crlfFile);
+    assert.equal(await readFile(crlfFile, "utf8"), crlf);
+    // A --create dump would run outside `app`: refused with a clear message.
     await assert.rejects(
       assertCompleteDump(
-        await write("cut-trailer.sql", full + trailer.slice(0, 40)),
+        await write(
+          "create.sql",
+          head +
+            "CREATE DATABASE app WITH TEMPLATE = template0;\n\\connect app\n" +
+            body +
+            footer,
+        ),
       ),
-      /Incomplete/,
+      /made with pg_dump --create/,
+    );
+    // Both imports refuse while a main reset is pending.
+    await writeFile(path.join(dir, "reset.json"), "{}");
+    await assert.rejects(
+      importDump(main, crlfFile),
+      /db reset did not complete/,
+    );
+    const { importDatabase } = await import("../src/managed/resources.js");
+    await assert.rejects(
+      importDatabase(main, crlfFile, "DATABASE_URL"),
+      /db reset did not complete/,
     );
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -861,4 +984,14 @@ test("redaction removes shared secrets from diagnostics and streamed service out
   await new Promise((r) => setImmediate(r));
   assert.equal(out, redact(text, [secret]));
   assert.ok(!out.includes(secret));
+  // Command errors are redacted before the stderr tail is cut, so no part of
+  // a secret straddling the cut survives.
+  const { rememberSecrets } = await import("../src/managed/system.js");
+  rememberSecrets([secret]);
+  const failure = await run(process.execPath, [
+    "-e",
+    `process.stderr.write("A".repeat(10) + ${JSON.stringify(secret)} + "x".repeat(1980)); process.exit(3)`,
+  ]).catch((e) => String(e));
+  assert.match(failure, /failed \(3\)/);
+  assert.ok(!failure.includes(secret.slice(-20)), failure.slice(0, 80));
 });

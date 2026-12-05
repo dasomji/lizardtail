@@ -3,7 +3,15 @@ import { createHash } from "node:crypto";
 import { ensureServices, deleteServices } from "./tailscale-api.js";
 import { importDump } from "./resources.js";
 import { stopBridges } from "./bridge.js";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { projectAt, identity, assertName, type Project } from "./config.js";
 import {
@@ -18,6 +26,7 @@ import {
   exists,
   json,
   redact,
+  rememberSecrets,
   withLock,
   type Plan,
 } from "./system.js";
@@ -38,19 +47,26 @@ import {
   rootless,
   databaseState,
   backupDatabase,
-  recreateDatabase,
   ensureReadonly,
   suspendReadonly,
-  fenceDatabase,
-  unfenceDatabase,
+  retireReadonly,
+  quiesceDatabase,
+  databases,
+  previousDatabases,
+  createFenced,
+  dropDatabase,
+  renameDatabase,
+  copyDatabaseAcl,
   applyRetention,
   assertNotFinished,
   sharedReadonly,
-  databaseAccess,
   sharedSecrets,
   RESET_FILE,
+  RESET_PENDING,
+  BACKUP,
+  type DatabaseShape,
 } from "./resources.js";
-import { runReset } from "./reset.js";
+import { runReset, restorePrevious, type ResetOps } from "./reset.js";
 const entry = fileURLToPath(new URL("../index.js", import.meta.url));
 export function portsFromServe(status: any): number[] {
   const ports = new Set<number>();
@@ -250,7 +266,12 @@ export async function up(p: Plan) {
   if (await exists(path.join(p.dir, RESET_FILE))) throw Error(resetPending);
   if (await alive(p.unit)) {
     const rt = await json<Runtime>(path.join(p.dir, "runtime.json"));
-    if (rt.status === "ready") return;
+    if (rt.status === "ready") {
+      // A ready shared feature still needs main's database and a valid reader.
+      if ((await databaseState(p)) === "shared-readonly")
+        await startDatabase(p);
+      return;
+    }
     throw Error(`Instance is ${rt.status}; inspect logs before restarting`);
   }
   const d = await doctor(p);
@@ -451,8 +472,7 @@ export async function fork(p: Plan) {
   );
   if (running) await up(p);
 }
-const resetPending =
-  "Main's last db reset did not complete; rerun lizardtail db reset --instance main to resume it (its pre-reset backup is kept)";
+const resetPending = RESET_PENDING;
 /** Re-enable shared readers after main changed; a failed check keeps them disabled. */
 async function revalidate(main: Plan) {
   try {
@@ -474,57 +494,124 @@ async function migrate(p: Plan) {
   const db = p.project.database!;
   const shared = p.instance === "main" && sharedReadonly(p);
   if (shared) await suspendReadonly(p);
+  else if (p.instance === "main") await retireReadonly(p);
   await action(p, db.migrate, db.cwd);
   await markDatabase(p);
   if (shared) await revalidate(p);
 }
 /**
- * Back up main, recreate its database empty, migrate, then run database.seed,
- * as the journaled state machine in reset.ts (crash-safe and resumable).
+ * Rebuild main from database.seed by swap-by-rename (reset.ts): main's data is
+ * kept as its previous database. `restore` puts the previous database back.
  */
-export async function reset(p: Plan) {
+export async function reset(p: Plan, restore = false) {
   if (p.instance !== "main")
     throw Error(
       "db reset applies to main (--instance main); features fork from main",
     );
   const db = p.project.database;
   if (!db) throw Error("No database");
-  if (!db.seed)
+  if (!db.seed && !restore)
     throw Error(
       "db reset requires a database.seed command (after editing the manifest, run lizardtail plan --instance main)",
     );
-  const seed = db.seed;
-  const postgres = db.kind === "postgres";
   const journal = path.join(p.dir, RESET_FILE);
-  await runReset({
+  const common = {
     load: () => json(journal, null),
-    save: (j) => atomic(journal, j),
+    save: (j: unknown) => atomic(journal, j),
     clear: () => rm(journal, { force: true }),
     running: () => alive(p.unit),
-    stop: () => down(p),
+    stop: async () => {
+      if (await alive(p.unit)) await down(p);
+    },
     start: () => up(p),
     startDatabase: () => startDatabase(p),
-    access: async () =>
-      postgres ? databaseAccess(p) : { acl: null, owner: null },
-    fence: async () => {
-      if (postgres) await fenceDatabase(p);
-    },
-    backup: async ({ acl }) =>
-      !postgres && !(await exists(path.join(p.dir, "database.sqlite")))
-        ? undefined
-        : backupDatabase(p, { verify: true, retention: false, acl }),
-    exists,
-    recreate: (owner) => recreateDatabase(p, owner),
     migrate: async () => void (await action(p, db.migrate, db.cwd)),
-    seed: async () => void (await action(p, seed, db.cwd)),
+    seed: async () => void (await action(p, db.seed ?? ["true"], db.cwd)),
     mark: () => markDatabase(p),
-    unfence: (acl) => unfenceDatabase(p, acl),
     retention: async () => void (await applyRetention(p)),
     revalidate: async () => {
       if (sharedReadonly(p)) await revalidate(p);
     },
-    log: (m) => console.error(m),
-  });
+    log: (m: string) => console.error(m),
+  };
+  const ops: ResetOps =
+    db.kind === "postgres"
+      ? {
+          ...common,
+          names: (ts) => ({
+            app: "app",
+            prev: `app_prev_${ts}`,
+            reset: `app_reset_${ts}`,
+          }),
+          catalog: () => databases(p),
+          previous: async () => (await previousDatabases(p))[0],
+          quiesce: () => quiesceDatabase(p),
+          backup: () => backupDatabase(p, { retention: false }),
+          create: (name, shape) =>
+            createFenced(p, name, shape as DatabaseShape),
+          drop: (name, oid) => dropDatabase(p, name, oid),
+          rename: (from, to) => renameDatabase(p, from, to),
+          copyAccess: (from, to) => copyDatabaseAcl(p, from, to),
+        }
+      : sqliteResetOps(p, common);
+  await (restore ? restorePrevious(ops) : runReset(ops));
+}
+/** SQLite: files instead of databases, inode numbers instead of OIDs. */
+function sqliteResetOps(
+  p: Plan,
+  common: Omit<
+    ResetOps,
+    | "names"
+    | "catalog"
+    | "previous"
+    | "quiesce"
+    | "backup"
+    | "create"
+    | "drop"
+    | "rename"
+    | "copyAccess"
+  >,
+): ResetOps {
+  const file = (n: string) => path.join(p.dir, n);
+  const SQLITE = /^(database\.sqlite|backup-\d+\.sqlite|reset-\d+\.sqlite)$/;
+  return {
+    ...common,
+    names: (ts) => ({
+      app: "database.sqlite",
+      prev: `backup-${ts}.sqlite`,
+      reset: `reset-${ts}.sqlite`,
+    }),
+    catalog: async () => {
+      const out: Record<string, { oid: number }> = {};
+      for (const n of await readdir(p.dir))
+        if (SQLITE.test(n)) out[n] = { oid: (await stat(file(n))).ino };
+      return out;
+    },
+    previous: async () =>
+      (await readdir(p.dir))
+        .filter((n) => BACKUP.test(n) && n.endsWith(".sqlite"))
+        .sort(
+          (a, b) => Number(BACKUP.exec(b)![1]) - Number(BACKUP.exec(a)![1]),
+        )[0],
+    quiesce: async () => {},
+    backup: async () => undefined,
+    create: async (name) => {
+      await writeFile(file(name), "", { flag: "wx", mode: 0o600 });
+      return (await stat(file(name))).ino;
+    },
+    drop: async (name, oid) => {
+      if ((await stat(file(name))).ino !== oid)
+        throw Error(
+          `Refusing to remove ${name}: it is not the file this reset created`,
+        );
+      await rm(file(name));
+    },
+    rename: async (from, to) => {
+      if (await exists(file(to))) throw Error(`${to} already exists`);
+      await rename(file(from), file(to));
+    },
+    copyAccess: async () => {},
+  };
 }
 /**
  * Managed commands. Errors are redacted: the shared read-only password never
@@ -533,6 +620,7 @@ export async function reset(p: Plan) {
  */
 export async function managed(argv: string[]): Promise<boolean> {
   try {
+    rememberSecrets(await sharedSecrets().catch(() => []));
     return await managedCommand(argv);
   } catch (e) {
     const secrets = await sharedSecrets().catch(() => []);
@@ -701,7 +789,8 @@ async function managedCommand(argv: string[]): Promise<boolean> {
     else if (args[1] === "import" && source)
       await importDatabase(p, path.resolve(source), sourceKey);
     else if (args[1] === "fork") await fork(p);
-    else if (args[1] === "reset") await reset(p);
+    else if (args[1] === "reset")
+      await reset(p, args.includes("--restore-previous"));
     else if (args[1] === "migrate") {
       if (!p.project.database) throw Error("No database");
       if ((await databaseState(p)) === "shared-readonly")
