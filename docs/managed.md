@@ -43,19 +43,24 @@ previous database's ACL, re-enables shared readers and restarts main if it was
 running. Every step is journaled durably in `reset.json`. While it exists,
 features neither connect nor fork; main's `up`, `exec`, `refresh`,
 `db migrate`, `db import` and `finish` refuse; and nothing is pruned. Rerunning
-`db reset` resumes; a failed migrate or seed is retried on a fresh database.
-A rerun drops only a database this reset created, under the name and OID it
-journaled, that was never reachable; anything it cannot prove is its own is
-left alone and reported.
+`db reset` resumes; a failed migrate or seed is retried on a fresh database,
+and the failed one is kept as `app_failed_<ts>_<n>` (a migration may have
+granted access and a client written to it; retention treats it like a
+previous database). A rerun drops only a database this reset created, under
+the name and OID it journaled, on which no migrate or seed ran; anything it
+cannot prove is its own is left alone and reported.
 
 `lizardtail db reset --instance main --restore-previous` puts main's previous
 database back. On a pending reset whose new database was never reachable
-(before seeding finished) it aborts: the new database is dropped and
-`app_prev_<ts>` renamed back to `app`, with its data, ACL and settings
-untouched. From then on, and after a completed reset, it swaps the newest
-previous database in and keeps the current one as a newer `app_prev_<ts>`, so
-the swap can be repeated and nothing is dropped. Forks are independent and
-unaffected.
+(before seeding finished) it aborts: the new database is dropped (or kept as
+`app_failed_<ts>_<n>` if migrate or seed ran on it) and `app_prev_<ts>`
+renamed back to `app`, with its data, ACL and settings untouched. From then
+on, and after a completed reset, it swaps the newest previous database in and
+keeps the current one as a newer `app_prev_<ts>`, so the swap can be repeated
+and nothing is dropped. A previous database that was set aside before it got
+main's ACL is promoted only with the current database's ACL replayed onto it;
+if that ACL cannot be carried over, the restore refuses. Forks are independent
+and unaffected.
 
 Shared read-only mode protects main against accidental writes from unforked
 features and against data loss during reset, finish and retention. It does not
@@ -108,9 +113,13 @@ indefinitely unless `database.keepBackups` is set (`.sqlite` backups follow the
 same setting; previous databases are pruned only when recorded in
 `previous.json` under the same name and OID); `import.sql` is never pruned.
 Opting main into shared read-only mode restarts its PostgreSQL once so the
-loaded `pg_hba.conf` is exactly the file. If main's mode changes while a feature
-is running, that feature's `up` fails with a hint instead of serving the old
-database URL. Lizardtail redacts the shared read-only password from its own errors,
+loaded `pg_hba.conf` is exactly the file. It refuses while main's
+`pg_hba.conf` or `postgresql.conf` on disk has errors, checks the new file
+before the restart, and puts the previous file back (starting main again) if
+the server does not come back. If main's mode changes what backs a running
+feature's database (shared versus a private copy), that feature's `up` fails
+with a hint instead of serving the old database URL; a forked feature is
+unaffected. Lizardtail redacts the shared read-only password from its own errors,
 `status`, `doctor`, `logs` and the captured output of shared features'
 services; output of an explicit `lizardtail exec` is passed through unchanged. Lizardtail 0.2.0 and earlier decoded dump
 output chunk by chunk, so their `backup-*.sql` files, feature clones, and both

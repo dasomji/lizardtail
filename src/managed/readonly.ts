@@ -81,6 +81,120 @@ BEGIN
 END $$;
 `;
 
+/**
+ * Errors the server would hit when it next loads its configuration from disk:
+ * pg_hba_file_rules and pg_file_settings parse the files as they are now, not
+ * as loaded. A postgresql.conf entry that only waits for a restart is fine.
+ */
+export const CONFIG_ERRORS_SQL = `SELECT format('pg_hba.conf line %s: %s', line_number, error)
+  FROM pg_hba_file_rules WHERE error IS NOT NULL
+UNION ALL
+SELECT format('%s line %s: %s (%s)', f.sourcefile, f.sourceline, f.error, f.name)
+  FROM pg_file_settings f WHERE f.error IS NOT NULL
+   AND NOT EXISTS (SELECT FROM pg_settings s WHERE s.name = f.name AND s.pending_restart);
+`;
+/** Steps of applying Lizardtail's hba block to main's server, injectable for tests. */
+export interface HbaOps {
+  /** Errors in the on-disk configuration (CONFIG_ERRORS_SQL). */
+  configErrors(): Promise<string[]>;
+  /** A durable marker: the file may have been replaced but not yet validated. */
+  pending(): Promise<boolean>;
+  mark(): Promise<void>;
+  unmark(): Promise<void>;
+  /** HBA_SCRIPT: replace the block, keeping the previous file; true if changed. */
+  write(): Promise<boolean>;
+  /** HBA_CHECK_SQL against the on-disk rules. */
+  check(): Promise<void>;
+  restart(): Promise<void>;
+  reload(): Promise<void>;
+  /** Disable the reader and drain its sessions. */
+  suspend(): Promise<void>;
+  /** Put the previous file back while the server runs, and reload. */
+  restore(): Promise<void>;
+  /** Put the previous file back with the server stopped (or down), then start it. */
+  restoreStopped(): Promise<void>;
+}
+/**
+ * Apply the hba block so that main never goes offline for it: refuse when the
+ * on-disk configuration already has errors, check the candidate file as the
+ * server parses it before anything loads it, restart once when the block is
+ * new or changed (or a previous run replaced it without validating, per the
+ * marker), and put the previous file back if anything fails, also when the
+ * server did not come back. The marker is cleared only after `validate`.
+ */
+export async function applyHbaPolicy(
+  ops: HbaOps,
+  validate: () => Promise<void>,
+) {
+  const existing = await ops.configErrors();
+  if (existing.length)
+    throw Error(
+      `Main's PostgreSQL configuration on disk has errors (${existing.join("; ")}); fix them first. Shared read-only access stays disabled and nothing was changed.`,
+    );
+  const pending = await ops.pending();
+  if (!pending) await ops.mark();
+  let changed = false;
+  try {
+    changed = await ops.write();
+    if (!changed && !pending) await ops.unmark();
+    const candidate = await ops.configErrors();
+    if (candidate.length)
+      throw Error(
+        `The pg_hba.conf with Lizardtail's block would not load (${candidate.join("; ")}); refusing shared access`,
+      );
+    await ops.check();
+    if (changed || pending) {
+      try {
+        await ops.restart();
+      } catch (e) {
+        changed = false;
+        await ops.restoreStopped().catch((undo) => {
+          throw Error(
+            `Main's PostgreSQL did not come back after the restart for shared read-only access, and putting the previous pg_hba.conf back failed: ${String(e)}; ${String(undo)}`,
+          );
+        });
+        throw Error(
+          `Main's PostgreSQL did not come back after the restart for shared read-only access; the previous pg_hba.conf was put back and the server started again: ${String(e)}`,
+        );
+      }
+    } else await ops.reload();
+    await validate();
+    await ops.unmark();
+  } catch (e) {
+    await ops.suspend().catch(() => {});
+    if (changed) await ops.restore().catch(() => {});
+    throw e;
+  }
+}
+
+/**
+ * Outcomes of the reader's probe connections while it is still NOLOGIN: into
+ * `app` the right password must pass authentication and only then be refused
+ * the login, a wrong one must fail authentication (so the rule is a password
+ * method, not `trust`), and any other database must be rejected by pg_hba.conf.
+ */
+export function assertProbes(r: {
+  allowed: string;
+  wrong: string;
+  denied: string;
+}) {
+  if (!new RegExp(`role "${role}" is not permitted to log in`).test(r.allowed))
+    throw Error(
+      `Shared read-only login is not authenticated into main's app database by the loaded pg_hba.conf: ${r.allowed}`,
+    );
+  if (
+    !new RegExp(`password authentication failed for user "${role}"`).test(
+      r.wrong,
+    )
+  )
+    throw Error(
+      `The loaded pg_hba.conf does not authenticate the shared read-only login by password (a wrong password was not rejected): ${r.wrong}`,
+    );
+  if (!/pg_hba\.conf rejects connection/.test(r.denied))
+    throw Error(
+      `The loaded pg_hba.conf does not reject the shared read-only login outside app: ${r.denied}`,
+    );
+}
 /** Committed before setup so a failed validation leaves the reader unable to log in. */
 export const SUSPEND_SQL = `DO $$ BEGIN
   IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '${role}') THEN

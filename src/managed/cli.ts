@@ -39,6 +39,8 @@ import {
   importDatabase,
   rootless,
   databaseState,
+  databaseBacking,
+  type DatabaseState,
   backupDatabase,
   ensureReadonly,
   suspendReadonly,
@@ -52,6 +54,7 @@ import {
   dropDatabase,
   renameDatabase,
   copyDatabaseAcl,
+  assertAclCopyable,
   copyDatabaseSettings,
   applyRetention,
   assertNotFinished,
@@ -264,13 +267,21 @@ export async function up(p: Plan) {
   if (await alive(p.unit)) {
     const rt = await json<Runtime>(path.join(p.dir, "runtime.json"));
     if (rt.status === "ready") {
-      // A running instance keeps the database mode it was started with; if
-      // main's mode changed since, it must not keep serving the old URL.
+      // A running instance keeps the database it was started with; if main's
+      // mode changed which database backs it (main's, shared, or a private
+      // copy), it must not keep serving the old URL.
       const state = await databaseState(p);
       const started = (
-        await json<{ database?: string }>(path.join(p.dir, MODE_FILE), {})
+        await json<{ database?: DatabaseState }>(
+          path.join(p.dir, MODE_FILE),
+          {},
+        )
       ).database;
-      if (started && state && started !== state)
+      if (
+        started &&
+        state &&
+        databaseBacking(started) !== databaseBacking(state)
+      )
         throw Error(
           `${p.instance} is running with database mode "${started}", but main's manifest now gives it "${state}". Run lizardtail down and lizardtail up to switch (a private copy is created), ${state === "copy" ? 'or re-plan main with database.features "shared-readonly" to keep sharing' : "or lizardtail db fork"}`,
         );
@@ -541,11 +552,12 @@ export async function reset(p: Plan, restore = false) {
       app: "app",
       prev: `app_prev_${ts}`,
       reset: `app_reset_${ts}`,
+      failed: `app_failed_${ts}`,
     }),
     catalog: () => databases(p),
     preflight: () => assertResettable(p),
-    previous: async () => (await previousDatabases(p))[0]?.name,
-    remember: (name, oid) => rememberPrevious(p, name, oid),
+    previous: async () => (await previousDatabases(p))[0],
+    remember: (name, oid, acl) => rememberPrevious(p, name, oid, acl),
     forget: (name) => forgetPrevious(p, name),
     quiesce: () => quiesceDatabase(p),
     backup: () => backupDatabase(p, { retention: false }),
@@ -557,6 +569,7 @@ export async function reset(p: Plan, restore = false) {
     seed: async () => void (await action(p, db.seed ?? ["true"], db.cwd)),
     mark: () => markDatabase(p),
     copyAccess: (from, to) => copyDatabaseAcl(p, from, to),
+    assertAclCopyable: (name) => assertAclCopyable(p, name),
     retention: async () => void (await applyRetention(p)),
     revalidate: async () => {
       if (sharedReadonly(p)) await revalidate(p);

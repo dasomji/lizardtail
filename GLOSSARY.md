@@ -24,8 +24,12 @@
   `exposing`, `unfenced`) a rerun resumes from. `--restore-previous` aborts it
   before `seeded` and swaps back from then on.
 - **Previous database**: `app_prev_<ts>`, main's database as it was before a
-  reset or a restore swap; the reset's real backup. Recorded with its OID in
-  the **ledger** `previous.json`; retention prunes only ledger entries.
+  reset or a restore swap; the reset's real backup. Recorded with its OID and
+  whether its ACL is verified in the **ledger** `previous.json`; retention
+  prunes only ledger entries.
+- **Failed attempt**: `app_failed_<ts>_<n>`, a reset attempt on which migrate
+  or seed ran but did not finish. Never dropped by the reset (it may hold
+  writes); recorded in the ledger, and retention keeps the newest N.
 - **Fence**: the new database during a main reset accepts no non-superuser
   connections (`CONNECT` revoked from `PUBLIC` and the owner, the read-only
   login disabled) until it gets the previous database's ACL.

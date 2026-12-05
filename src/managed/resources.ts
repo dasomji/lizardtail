@@ -37,6 +37,10 @@ import {
   HBA_RESTORE_SCRIPT,
   HBA_CHECK_SQL,
   ENABLE_SQL,
+  CONFIG_ERRORS_SQL,
+  applyHbaPolicy,
+  assertProbes,
+  type HbaOps,
 } from "./readonly.js";
 export { READONLY_ROLE } from "./readonly.js";
 export const docker = (
@@ -509,6 +513,17 @@ export async function sharedSecrets() {
   return secrets;
 }
 export type DatabaseState = "main" | "copy" | "shared-readonly" | "forked";
+/**
+ * What backs DATABASE_URL: main's own database, main's database through the
+ * shared read-only login, or the instance's private copy. `copy` and `forked`
+ * differ only in how the copy came about, not in what the URL reaches.
+ */
+export const databaseBacking = (state: DatabaseState) =>
+  state === "main"
+    ? "main"
+    : state === "shared-readonly"
+      ? "shared"
+      : "private";
 export const sharedReadonly = (p: Plan) =>
   p.project.database?.kind === "postgres" &&
   p.project.database.features === "shared-readonly";
@@ -550,13 +565,16 @@ export async function psql(p: Plan, sql: string, database = "app") {
   );
 }
 const container = (p: Plan) => name(p, "db");
+const HBA_PENDING_FILE = "hba-restart.json";
 /**
- * Replace Lizardtail's pg_hba block atomically. Returns whether the file
- * changed and a function that puts the previous file back and reloads;
- * callers drain shared sessions before using it.
+ * The real steps behind applyHbaPolicy (readonly.ts) for main's container.
+ * The file is changed only through HBA_SCRIPT and HBA_RESTORE_SCRIPT, which
+ * replace it by rename; with the server stopped, the restore runs in a
+ * throwaway container of the same image on the same volumes.
  */
-async function applyHba(main: Plan) {
+async function hbaOps(main: Plan): Promise<HbaOps> {
   const hba = (await psql(main, "SHOW hba_file", "postgres")).trim();
+  const marker = path.join(main.dir, HBA_PENDING_FILE);
   const script = (body: string) =>
     docker(main, [
       "exec",
@@ -569,23 +587,58 @@ async function applyHba(main: Plan) {
       "sh",
       hba,
     ]);
-  const changed = (await script(HBA_SCRIPT)).trim() === "changed";
+  const reload = async () =>
+    void (await psql(main, "SELECT pg_reload_conf()", "postgres"));
   return {
-    changed,
-    // Only a file this call replaced is put back; an unchanged one stays.
-    restore: async () => {
-      if (!changed) return;
-      await script(HBA_RESTORE_SCRIPT);
-      await psql(main, "SELECT pg_reload_conf()", "postgres");
+    configErrors: async () =>
+      (await psql(main, CONFIG_ERRORS_SQL, "postgres"))
+        .trim()
+        .split("\n")
+        .filter(Boolean),
+    pending: () => exists(marker),
+    mark: () => durable(marker, { at: new Date().toISOString(), hba }),
+    unmark: () => durable(marker, null),
+    write: async () => (await script(HBA_SCRIPT)).trim() === "changed",
+    check: async () => void (await psql(main, HBA_CHECK_SQL, "postgres")),
+    // The image stops PostgreSQL with a fast shutdown; afterwards the loaded
+    // hba policy is exactly the file, not whatever a reload accepted.
+    restart: async () => {
+      await docker(main, ["restart", "-t", "60", container(main)]);
+      await waitReady(main);
     },
+    reload,
+    suspend: () => suspendReadonly(main),
+    restore: async () => {
+      await script(HBA_RESTORE_SCRIPT);
+      await reload();
+    },
+    restoreStopped: () => restoreHbaStopped(main, hba),
   };
 }
 /**
- * Restart main's PostgreSQL (the image stops it with a fast shutdown), so the
- * loaded hba policy is exactly the file, not whatever a reload accepted.
+ * Put main's previous hba file back while its server is stopped (it is
+ * stopped first if it is still up), then start it and wait until it is ready.
  */
-async function restartDatabase(main: Plan) {
-  await docker(main, ["restart", "-t", "60", container(main)]);
+export async function restoreHbaStopped(main: Plan, hba: string) {
+  await docker(main, ["stop", "-t", "60", container(main)]);
+  await docker(main, [
+    "run",
+    "--rm",
+    "--network",
+    "none",
+    "--label",
+    `dev.lizardtail.instance=${main.id}`,
+    "--volumes-from",
+    container(main),
+    "--entrypoint",
+    "sh",
+    main.project.database!.image!,
+    "-c",
+    HBA_RESTORE_SCRIPT,
+    "sh",
+    hba,
+  ]);
+  await docker(main, ["start", container(main)]);
   await waitReady(main);
 }
 // Connects as the read-only login over TCP inside main's container; the
@@ -595,38 +648,34 @@ exec psql -X -At -h 127.0.0.1 -U ${READONLY_ROLE} -d "$1" -c "SELECT 1"`;
 /**
  * Prove the loaded hba policy and the verifier while the role is still
  * NOLOGIN: into `app` the server must authenticate the password and only then
- * refuse the login; anywhere else pg_hba.conf must reject it before auth.
+ * refuse the login (and reject a wrong password, so it is not `trust`);
+ * anywhere else pg_hba.conf must reject it before auth.
  */
 async function probeReadonly(main: Plan, password: string) {
-  const probe = (database: string) =>
+  const probe = (database: string, secret = password) =>
     docker(
       main,
       ["exec", "-i", container(main), "sh", "-c", PROBE_SCRIPT, "sh", database],
-      password + "\n",
+      secret + "\n",
     ).then(
       (out) => `connected: ${out}`,
       (e) => String(e),
     );
-  const allowed = await probe("app");
-  if (!/role "lizardtail_readonly" is not permitted to log in/.test(allowed))
-    throw Error(
-      `Shared read-only login is not authenticated into main's app database by the loaded pg_hba.conf: ${allowed}`,
-    );
-  const denied = await probe("postgres");
-  if (!/pg_hba\.conf rejects connection/.test(denied))
-    throw Error(
-      `The loaded pg_hba.conf does not reject the shared read-only login outside app: ${denied}`,
-    );
+  assertProbes({
+    allowed: await probe("app"),
+    wrong: await probe("app", randomBytes(24).toString("hex")),
+    denied: await probe("postgres"),
+  });
 }
 /**
  * Create or re-validate main's read-only login and enable it only after every
- * check passed: the hba rules as parsed (after a server restart when the
- * block is new or changed), the privilege contract (one
- * transaction, still NOLOGIN), real connections against the loaded policy,
- * and the contract again in the transaction that finally sets LOGIN. The
- * password stays in main's private state; the server only receives a SCRAM
- * verifier. On failure the login is disabled and its sessions drained first,
- * then the previous hba file is restored.
+ * check passed: the hba file as the server parses it (before a restart when
+ * the block is new or changed; see applyHbaPolicy), the privilege contract
+ * (one transaction, still NOLOGIN), real connections against the loaded
+ * policy, and the contract again in the transaction that finally sets LOGIN.
+ * The password stays in main's private state; the server only receives a
+ * SCRAM verifier. On failure the login is disabled and its sessions drained
+ * first, then the previous hba file is restored.
  */
 export async function ensureReadonly(main: Plan) {
   if (main.instance !== "main" || !sharedReadonly(main))
@@ -634,14 +683,7 @@ export async function ensureReadonly(main: Plan) {
       'Shared read-only access requires main\'s manifest to set database.features "shared-readonly"',
     );
   await psql(main, SUSPEND_SQL, "postgres");
-  let restoreHba: (() => Promise<void>) | undefined;
-  try {
-    const hba = await applyHba(main);
-    restoreHba = hba.restore;
-    // Opting in (a new or changed block) restarts main's server once, so the
-    // loaded policy equals the file; an unchanged file only needs a reload.
-    if (hba.changed) await restartDatabase(main);
-    else await psql(main, "SELECT pg_reload_conf()", "postgres");
+  await applyHbaPolicy(await hbaOps(main), async () => {
     await psql(main, HBA_CHECK_SQL, "postgres");
     const file = path.join(main.dir, READONLY_FILE);
     if (!(await exists(file)))
@@ -651,11 +693,7 @@ export async function ensureReadonly(main: Plan) {
     await psql(main, setupSql(scramVerifier(password)));
     await probeReadonly(main, password);
     await psql(main, ENABLE_SQL);
-  } catch (e) {
-    await suspendReadonly(main).catch(() => {});
-    if (restoreHba) await restoreHba().catch(() => {});
-    throw e;
-  }
+  });
 }
 /** Terminate matching client sessions until none remain (they may take a moment to exit). */
 async function drain(main: Plan, where: string, what: string) {
@@ -721,14 +759,14 @@ export interface DatabaseShape {
   ctype: string;
 }
 export type Catalog = Record<string, { oid: number; shape: DatabaseShape }>;
-/** Main's `app` plus databases named like `app_prev_<ts>` and `app_reset_<ts>_<n>`. */
+/** Main's `app` plus databases named like Lizardtail's previous, reset and failed ones. */
 export async function databases(p: Plan): Promise<Catalog> {
   const out = await psql(
     p,
     `SELECT coalesce(json_object_agg(datname, json_build_object('oid', oid::bigint,
   'shape', json_build_object('owner', pg_get_userbyid(datdba), 'encoding', pg_encoding_to_char(encoding),
                              'collate', datcollate, 'ctype', datctype))), '{}')
-FROM pg_database WHERE datname = 'app' OR datname ~ '^app_(prev_[0-9]+|reset_[0-9]+_[0-9]+)$'`,
+FROM pg_database WHERE datname = 'app' OR datname ~ '^app_(prev_[0-9]+|(reset|failed)_[0-9]+_[0-9]+)$'`,
     "postgres",
   );
   return JSON.parse(out.trim());
@@ -811,6 +849,17 @@ const DELEGATED = (db: string) =>
                  quote_ident(pg_get_userbyid(a.grantor)))
    FROM pg_database d, aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
    WHERE d.datname = ${db} AND (a.is_grantable OR a.grantor <> d.datdba)`;
+/** Refuse unless copyDatabaseAcl can carry `name`'s database ACL over exactly. */
+export async function assertAclCopyable(p: Plan, name: string) {
+  const delegated = (await psql(p, DELEGATED(literal(name)), "postgres"))
+    .trim()
+    .split("\n")
+    .filter(Boolean);
+  if (delegated.length)
+    throw Error(
+      `The database ACL of ${name} has grant options or grants made by a role other than its owner (${delegated.join("; ")}); revoke these (REVOKE ... CASCADE), grant again as the owner if needed, and rerun`,
+    );
+}
 /**
  * Give `to` exactly the database ACL of `from`. Only grants made by the owner
  * without grant options are supported (checked before a reset starts and
@@ -900,7 +949,7 @@ export function splitSettingList(raw: string): string[] | undefined {
   }
 }
 const ident = (s: string) => `"${s.replace(/"/g, '""')}"`;
-interface SettingRow {
+export interface SettingRow {
   role: string | null;
   config: string[];
 }
@@ -950,29 +999,44 @@ FROM pg_db_role_setting r JOIN pg_database d ON d.oid = r.setdatabase WHERE d.da
  * rules cannot parse.
  */
 export async function assertResettable(p: Plan) {
-  const delegated = (await psql(p, DELEGATED(literal("app")), "postgres"))
-    .trim()
-    .split("\n")
-    .filter(Boolean);
-  if (delegated.length)
+  await assertAclCopyable(p, "app").catch((e) => {
     throw Error(
-      `Main's database ACL has grant options or grants made by a role other than its owner (${delegated.join("; ")}). db reset carries over only grants made by the owner or a superuser without grant options; revoke these (REVOKE ... CASCADE), grant again as the owner if needed, and rerun. Nothing was changed.`,
+      `db reset carries over only grants made by the owner or a superuser without grant options. ${String(e).replace(/^Error: /, "")}. Nothing was changed.`,
     );
+  });
   for (const row of await databaseSettings(p, "app"))
     for (const item of row.config) settingStatement("app", row.role, item);
 }
 /**
+ * Settings as comparable text: per role, each setting once, with list
+ * settings (GUC_LIST_INPUT) as their parsed elements (the server re-joins
+ * them with ", ") and scalar values exactly as stored.
+ */
+export function normalizeSettings(rows: SettingRow[]) {
+  return rows
+    .flatMap((r) =>
+      r.config.map((item) => {
+        const at = item.indexOf("=");
+        const key = item.slice(0, at);
+        const raw = item.slice(at + 1);
+        const value = LIST_SETTINGS.has(key.toLowerCase())
+          ? (splitSettingList(raw) ?? raw)
+          : raw;
+        return JSON.stringify([r.role, key.toLowerCase(), value]);
+      }),
+    )
+    .sort();
+}
+/**
  * Give `to` (still fenced) the database-level settings of `from`: ALTER
- * DATABASE ... SET and ALTER ROLE ... IN DATABASE ... SET. They must match.
+ * DATABASE ... SET and ALTER ROLE ... IN DATABASE ... SET. They must match
+ * (list settings element by element, scalars exactly).
  */
 export async function copyDatabaseSettings(p: Plan, from: string, to: string) {
   const rows = await databaseSettings(p, from);
   const statements = rows.flatMap((r) =>
     r.config.map((item) => settingStatement(to, r.role, item)),
   );
-  const same = (db: string) =>
-    `ARRAY(SELECT (r.setrole, r.setconfig)::text FROM pg_db_role_setting r
-           JOIN pg_database d ON d.oid = r.setdatabase WHERE d.datname = ${literal(db)} ORDER BY 1)`;
   await psql(
     p,
     `BEGIN;
@@ -981,21 +1045,25 @@ SELECT format('ALTER ROLE %I IN DATABASE %I RESET ALL', pg_get_userbyid(r.setrol
   FROM pg_db_role_setting r JOIN pg_database d ON d.oid = r.setdatabase
   WHERE d.datname = ${literal(to)} AND r.setrole <> 0 \\gexec
 ${statements.join("\n")}
-DO $$ BEGIN
-  IF ${same(to)} IS DISTINCT FROM ${same(from)} THEN
-    RAISE EXCEPTION 'Could not give % the database settings of %', ${literal(to)}, ${literal(from)};
-  END IF;
-END $$;
 COMMIT;
 `,
     "postgres",
   );
+  const [want, got] = [rows, await databaseSettings(p, to)].map((x) =>
+    normalizeSettings(x),
+  );
+  if (JSON.stringify(want) !== JSON.stringify(got))
+    throw Error(
+      `Could not give ${to} the database settings of ${from} (expected ${want.join(" ")}, got ${got.join(" ")})`,
+    );
 }
 const LEDGER_FILE = "previous.json";
 interface LedgerEntry {
   name: string;
   oid: number;
   at: string;
+  /** Its database ACL is verified (an original, or replayed and compared). */
+  acl?: boolean;
 }
 const ledgerOf = async (p: Plan) =>
   (
@@ -1003,10 +1071,18 @@ const ledgerOf = async (p: Plan) =>
       databases: [],
     })
   ).databases;
-/** Durably record that `name` (with `oid`) is one of main's previous databases. */
-export async function rememberPrevious(p: Plan, name: string, oid: number) {
+/**
+ * Durably record that `name` (with `oid`) is one of main's previous (or
+ * failed) databases, and whether its database ACL is verified.
+ */
+export async function rememberPrevious(
+  p: Plan,
+  name: string,
+  oid: number,
+  acl: boolean,
+) {
   const entries = (await ledgerOf(p)).filter((e) => e.name !== name);
-  entries.push({ name, oid, at: new Date().toISOString() });
+  entries.push({ name, oid, at: new Date().toISOString(), acl });
   await durable(path.join(p.dir, LEDGER_FILE), { databases: entries });
 }
 export async function forgetPrevious(p: Plan, name: string) {
@@ -1017,20 +1093,31 @@ export async function forgetPrevious(p: Plan, name: string) {
     });
 }
 const PREVIOUS = /^app_prev_(\d+)$/;
+const FAILED = /^app_failed_(\d+)_(\d+)$/;
 /**
- * Newest first: main's previous databases recorded in Lizardtail's ledger that
- * still exist under the recorded name with the recorded OID. A database is
- * never treated as a previous database by its name alone.
+ * Newest first: ledger entries matching `pattern` that still exist under the
+ * recorded name with the recorded OID. A database is never treated as one of
+ * Lizardtail's by its name alone.
  */
-export async function previousDatabases(p: Plan) {
+async function ledgerDatabases(p: Plan, pattern: RegExp) {
   const cat = await databases(p);
+  const order = (name: string) =>
+    pattern
+      .exec(name)!
+      .slice(1)
+      .map((x) => Number(x));
   return (await ledgerOf(p))
-    .filter((e) => PREVIOUS.test(e.name) && cat[e.name]?.oid === e.oid)
-    .sort(
-      (a, b) =>
-        Number(PREVIOUS.exec(b.name)![1]) - Number(PREVIOUS.exec(a.name)![1]),
-    );
+    .filter((e) => pattern.test(e.name) && cat[e.name]?.oid === e.oid)
+    .map((e) => ({ name: e.name, oid: e.oid, acl: e.acl === true }))
+    .sort((a, b) => {
+      const [x, y] = [order(a.name), order(b.name)];
+      return y[0] - x[0] || (y[1] ?? 0) - (x[1] ?? 0);
+    });
 }
+/** Main's previous databases recorded in the ledger, newest first. */
+export const previousDatabases = (p: Plan) => ledgerDatabases(p, PREVIOUS);
+/** Reset attempts that ran project commands and were kept, newest first. */
+export const failedDatabases = (p: Plan) => ledgerDatabases(p, FAILED);
 export const BACKUP = /^backup-(\d+)\.(sql|sqlite)$/;
 /** Keep the newest `keep` automatic backups; never touches import.sql or other files. */
 export async function pruneBackups(dir: string, keep: number) {
@@ -1045,8 +1132,9 @@ export async function pruneBackups(dir: string, keep: number) {
 /**
  * Retention is opt-in: without `database.keepBackups` nothing is pruned. It
  * keeps the newest `keepBackups` backup files and, separately, the newest
- * `keepBackups` previous databases recorded in the ledger (never matched by
- * name alone). While a main reset is pending nothing is pruned.
+ * `keepBackups` previous databases and failed reset attempts recorded in the
+ * ledger (never matched by name alone). While a main reset is pending nothing
+ * is pruned.
  */
 export async function applyRetention(p: Plan) {
   const keep = p.project.database?.keepBackups;
@@ -1054,8 +1142,10 @@ export async function applyRetention(p: Plan) {
     return [];
   const removed = await pruneBackups(p.dir, keep);
   if (p.project.database?.kind === "postgres") {
-    const live = await previousDatabases(p);
-    for (const e of live.slice(keep)) {
+    const prev = await previousDatabases(p);
+    const failed = await failedDatabases(p);
+    const live = [...prev, ...failed];
+    for (const e of [...prev.slice(keep), ...failed.slice(keep)]) {
       await dropDatabase(p, e.name, e.oid);
       await forgetPrevious(p, e.name);
       removed.push(e.name);

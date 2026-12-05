@@ -14,16 +14,21 @@
 //   created    rename app -> app_prev_<ts> (recorded in the ledger first),
 //              then the new database -> app.
 //   swapped    migrate and seed into the new app (still fenced).
-//   migrating  a migrate/seed did not finish: drop that new app (journaled
-//              OID; it was never reachable), create a fresh one, swap again.
+//   migrating  a migrate/seed did not finish. A project command may have
+//              granted access and a client may have written to it, so it is
+//              never dropped: it is renamed to app_failed_<ts>_<attempt>,
+//              recorded in the ledger (retention governs it), and a fresh
+//              database is created and swapped in.
 //   seeded     migrate and seed done; the next step makes the new app
 //              reachable, so `exposing` is journaled first.
 //   exposing   replay the previous database's ACL.
 //   unfenced   re-enable readers, end the journal, prune, restart.
 // Only a database this reset created, whose current OID equals the journaled
-// OID and that was never reachable, is ever dropped. Anything else is left
-// alone and reported. From `seeded` on, --restore-previous swaps instead of
-// dropping and keeps the replacement as a newer previous database.
+// OID and on which no project command ever ran, is ever dropped. Anything
+// else is left alone and reported. From `seeded` on, --restore-previous swaps
+// instead of dropping and keeps the replacement as a newer previous database;
+// the ledger records whether its ACL was ever replayed, and a later restore
+// promotes an entry without one only after replaying and verifying it.
 
 export interface Entry {
   oid: number;
@@ -35,6 +40,8 @@ export interface ResetNames {
   prev: string;
   /** Prefix of this reset's new databases; each attempt adds `_<attempt>`. */
   reset: string;
+  /** Prefix under which an attempt that ran project commands is kept. */
+  failed: string;
 }
 export type ResetPhase =
   | "prepared"
@@ -70,13 +77,24 @@ export interface RestoreJournal {
   at: string;
   ts: number;
   running: boolean;
-  /** The previous database to bring back, and its OID. */
+  /** The previous database to bring back, and its OID (from the ledger). */
   from: string;
   fromOid: number;
   /** The current app's OID; it is kept aside as a new previous database. */
   appOid: number;
+  /** Whether the current app's ACL is verified (recorded in the ledger). */
+  appAcl: boolean;
+  /** `from` never had its ACL replayed: replay it from the current app. */
+  replayAcl: boolean;
 }
 export type Journal = ResetJournal | RestoreJournal;
+/** A ledger entry: one of main's previous databases. */
+export interface Previous {
+  name: string;
+  oid: number;
+  /** Its database ACL was verified (the original's, or replayed and compared). */
+  acl: boolean;
+}
 export interface ResetOps {
   load(): Promise<Journal | null>;
   /** Durable: on disk before it returns. */
@@ -92,9 +110,12 @@ export interface ResetOps {
   /** Refuse a reset this design cannot carry over exactly (ACL, settings). */
   preflight(): Promise<void>;
   /** Newest previous database recorded in the ledger that still exists. */
-  previous(): Promise<string | undefined>;
-  /** Record (durably) that `name` with `oid` is one of main's previous databases. */
-  remember(name: string, oid: number): Promise<void>;
+  previous(): Promise<Previous | undefined>;
+  /**
+   * Record (durably) that `name` with `oid` is one of main's previous (or
+   * failed) databases, and whether its ACL is verified.
+   */
+  remember(name: string, oid: number, acl: boolean): Promise<void>;
   forget(name: string): Promise<void>;
   /** Shared login off and no client session on main's database. */
   quiesce(): Promise<void>;
@@ -112,12 +133,14 @@ export interface ResetOps {
   mark(): Promise<void>;
   /** Give `to` the database ACL of `from`; this makes `to` reachable. */
   copyAccess(from: string, to: string): Promise<void>;
+  /** Refuse unless copyAccess can carry `name`'s ACL over exactly. */
+  assertAclCopyable(name: string): Promise<void>;
   retention(): Promise<void>;
   revalidate(): Promise<void>;
   log(message: string): void;
 }
 
-/** Phases in which the new database was never reachable by non-superusers. */
+/** Phases in which the new database's ACL was never replayed. */
 const UNEXPOSED: ResetPhase[] = ["prepared", "created", "swapped", "migrating"];
 
 const unexpected = (n: ResetNames, cat: Catalog) =>
@@ -144,6 +167,24 @@ async function dropAttempt(ops: ResetOps, j: ResetJournal, cat: Catalog) {
     return undefined;
   }
   return leftAlone(j.resetName);
+}
+
+/**
+ * A migrate or seed ran on the current attempt (now `app`), so it is never
+ * dropped: rename it to app_failed_<ts>_<attempt> and record it in the ledger.
+ * Without `app`, it was already set aside (or a later attempt is being built).
+ */
+async function setAsideFailed(ops: ResetOps, j: ResetJournal) {
+  const n = ops.names(j.ts);
+  const cat = await ops.catalog();
+  if (!cat[n.app]) return;
+  const failed = `${n.failed}_${j.attempt ?? 0}`;
+  if (cat[n.app].oid !== j.resetOid || cat[failed]) throw unexpected(n, cat);
+  await ops.remember(failed, j.resetOid, false);
+  await ops.rename(n.app, failed);
+  ops.log(
+    `Kept the failed attempt as ${failed}: a migrate or seed ran on it, so it may hold writes. Retention removes it like a previous database; inspect or drop it by hand.`,
+  );
 }
 
 /** Name of the database that currently holds main's original data, by OID. */
@@ -239,21 +280,17 @@ export async function runReset(ops: ResetOps) {
   }
   try {
     if (j.phase === "migrating") {
-      // The new app was partly migrated or seeded and never reachable:
-      // replace it with a fresh one.
+      // The new app was partly migrated or seeded: keep it aside as a failed
+      // attempt and build a fresh one.
       await settle(ops);
-      const cat = await ops.catalog();
-      if (cat[n.app] && cat[n.app].oid === j.resetOid)
-        await ops.drop(n.app, j.resetOid);
-      else if (cat[n.app] && cat[n.app].oid !== j.appOid)
-        throw unexpected(n, cat);
+      await setAsideFailed(ops, j);
       j = await createFresh(ops, j);
     }
     if (j.phase === "created") {
       await settle(ops);
       let cat = await ops.catalog();
       if (cat[n.app]?.oid === j.appOid && !cat[n.prev]) {
-        await ops.remember(n.prev, j.appOid);
+        await ops.remember(n.prev, j.appOid, true);
         await ops.rename(n.app, n.prev);
         cat = await ops.catalog();
       }
@@ -308,32 +345,37 @@ export async function runReset(ops: ResetOps) {
 }
 
 /**
- * Put main's previous database back. A pending reset whose new database was
- * never reachable is aborted: its own database (journaled OID) is dropped and
- * the original renamed back. From `seeded` on, and after a completed reset,
- * the current database is kept aside as a newer previous database instead
- * (nothing is dropped), so the swap can be repeated.
+ * Put main's previous database back. A pending reset on which no project
+ * command ran is aborted: its own database (journaled OID) is dropped and the
+ * original renamed back; one that ran migrate or seed is kept as a failed
+ * attempt. From `seeded` on, and after a completed reset, the current
+ * database is kept aside as a newer previous database instead (nothing is
+ * dropped), so the swap can be repeated. A previous database whose ACL was
+ * never replayed is promoted only together with a verified replay of the
+ * current database's ACL.
  */
 export async function restorePrevious(ops: ResetOps) {
   let j = await ops.load();
   const swapTo = async (
     running: boolean,
-    from: string,
-    fromOid: number,
+    from: Previous,
     appOid: number,
+    appAcl: boolean,
   ) => {
     // The current database is kept as app_prev_<ts>; never reuse `from`'s name.
     let ts = Date.now();
-    while (ops.names(ts).prev === from) ts++;
+    while (ops.names(ts).prev === from.name) ts++;
     const r: RestoreJournal = {
       kind: "restore",
       phase: "restoring",
       at: new Date().toISOString(),
       ts,
       running,
-      from,
-      fromOid,
+      from: from.name,
+      fromOid: from.oid,
       appOid,
+      appAcl,
+      replayAcl: !from.acl,
     };
     await ops.save(r);
     return r;
@@ -344,13 +386,29 @@ export async function restorePrevious(ops: ResetOps) {
     const from = await ops.previous();
     const cat = await ops.catalog();
     const app = cat[ops.names(0).app];
-    if (!from || !cat[from]) throw Error("Main has no previous database");
+    if (!from) throw Error("Main has no previous database");
     if (!app) throw Error("Main has no current database");
-    j = await swapTo(running, from, cat[from].oid, app.oid);
+    // The ledger's OID is the one journaled; the catalog must still agree.
+    if (cat[from.name]?.oid !== from.oid)
+      throw Error(
+        `${from.name} is no longer the database recorded in main's ledger; nothing was changed`,
+      );
+    if (!from.acl)
+      await ops.assertAclCopyable(ops.names(0).app).catch((e) => {
+        throw Error(
+          `${from.name} never had main's database ACL replayed (it was set aside before its reset made it reachable), and the current database's ACL cannot be carried over to it: ${String(e).replace(/^Error: /, "")}. Nothing was changed.`,
+        );
+      });
+    j = await swapTo(running, from, app.oid, true);
   } else if (j.kind === "reset" && !UNEXPOSED.includes(j.phase)) {
     // The replacement may have been reachable: keep it, swap the original in.
     const n = ops.names(j.ts);
-    j = await swapTo(j.running, n.prev, j.appOid, j.resetOid!);
+    j = await swapTo(
+      j.running,
+      { name: n.prev, oid: j.appOid, acl: true },
+      j.resetOid!,
+      j.phase === "unfenced",
+    );
   }
   await settle(ops);
   let cat = await ops.catalog();
@@ -358,7 +416,9 @@ export async function restorePrevious(ops: ResetOps) {
   if (j.kind === "restore") {
     const n = ops.names(j.ts);
     if (cat[n.app]?.oid === j.appOid && !cat[n.prev]) {
-      await ops.remember(n.prev, j.appOid);
+      // Never move the current database aside unless `from` can take its place.
+      if (cat[j.from]?.oid !== j.fromOid) throw unexpected(n, cat);
+      await ops.remember(n.prev, j.appOid, j.appAcl);
       await ops.rename(n.app, n.prev);
       cat = await ops.catalog();
     }
@@ -367,12 +427,17 @@ export async function restorePrevious(ops: ResetOps) {
       cat = await ops.catalog();
     }
     if (cat[n.app]?.oid !== j.fromOid) throw unexpected(n, cat);
+    // Compared exactly; until it succeeds the journal stays and a rerun
+    // repeats it (the promoted database is still fenced meanwhile).
+    if (j.replayAcl) await ops.copyAccess(n.prev, n.app);
     await ops.forget(j.from);
   } else {
     // Abort a reset whose new database was never reachable.
     const n = ops.names(j.ts);
-    if (j.resetOid !== undefined && cat[n.app]?.oid === j.resetOid)
+    if (j.phase === "migrating") await setAsideFailed(ops, j);
+    else if (j.resetOid !== undefined && cat[n.app]?.oid === j.resetOid)
       await ops.drop(n.app, j.resetOid);
+    cat = await ops.catalog();
     const note = await dropAttempt(ops, j, cat);
     if (note) notes.push(note);
     cat = await ops.catalog();

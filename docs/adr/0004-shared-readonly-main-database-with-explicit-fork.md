@@ -53,18 +53,28 @@ main's `app` database on main's existing loopback port, using the login role
   `postgres`.
 - A marked `pg_hba.conf` block allows the role only into `app` (SCRAM) and
   rejects it everywhere else. The file is written next to the live one and
-  renamed into place (the previous version stays as `.lizardtail.prev`). When
-  the block is new or changed (opting in), main's server is restarted once, so
-  the loaded policy is exactly the file rather than whatever a reload accepted;
-  an unchanged file is only reloaded. Then `pg_hba_file_rules` must show no
-  errors and Lizardtail's three
-  rules first (in rule order across include files on PostgreSQL 16+). Real
-  connections then probe the loaded policy while the role is still `NOLOGIN`:
-  into `app` the server must get as far as authenticating and refuse with "not
-  permitted to log in" (the allow rule and SCRAM matched), into `postgres` it
-  must refuse with "pg_hba.conf rejects connection". Any failure first disables
-  the login and drains its sessions, then restores the previous file (only if
-  this run replaced it) and reloads.
+  renamed into place (the previous version stays as `.lizardtail.prev`).
+  Nothing is written while the on-disk configuration already has errors
+  (`pg_hba_file_rules`, and `pg_file_settings` apart from values that only
+  wait for a restart): main would not come back from a restart. The candidate
+  file is then checked the same way, as the server parses it from disk (no
+  errors, Lizardtail's three rules first in rule order across include files on
+  PostgreSQL 16+), before anything loads it. When the block is new or changed
+  (opting in), main's server is restarted once, so the loaded policy is
+  exactly the file rather than whatever a reload accepted; an unchanged file is
+  only reloaded. A durable marker (`hba-restart.json`) written before the file
+  is replaced and removed only after the whole validation succeeded makes a
+  run interrupted between replacement and restart restart on the next try.
+  If the server does not come back, the previous file is put back with the
+  server stopped (a throwaway container of the same image on the same volume)
+  and main is started again. Real connections then probe the loaded policy
+  while the role is still `NOLOGIN`: into `app` the server must get as far as
+  authenticating and refuse with "not permitted to log in" (the allow rule
+  and SCRAM matched), a wrong password must fail authentication (so the rule
+  is a password method, not `trust`), and into `postgres` it must refuse with
+  "pg_hba.conf rejects connection". Any failure first disables the login and
+  drains its sessions, then restores the previous file (only if this run
+  replaced it) and reloads.
 - Default `PUBLIC` privileges that would let it persist something (`TEMPORARY`
   on `app`, `EXECUTE` on the large-object creators and on `SECURITY DEFINER`
   routines) are revoked from `PUBLIC` and granted back only to the
@@ -109,16 +119,23 @@ encoding and locale of `app`, and whether main's preview was running. Then:
    its OID. While it is still fenced, give it the original's database-level
    settings (`ALTER DATABASE … SET`, `ALTER ROLE … IN DATABASE … SET`), written
    as pg_dump writes them: scalar values as string literals, list settings
-   split by pg_dump's `SplitGUCList` rules. A failure drops only that database
-   (journaled OID and name), removes the journal and restarts main.
+   split by pg_dump's `SplitGUCList` rules. They are then compared with the
+   original's: list settings (`GUC_LIST_INPUT`, e.g. `search_path`) element
+   by element, since the server re-joins the elements with `, ` (a value set
+   with `FROM CURRENT` may be stored as `public,pg_catalog`), scalars exactly.
+   A failure drops only that database (journaled OID and name; no project
+   command ran on it), removes the journal and restarts main.
 2. `created`: record `app_prev_<ts>` in the ledger (`previous.json` in main's
    state directory), rename `app` to it, then rename the new database to
    `app`. Each rename attempt is its own session, so it sees sessions fresh,
    terminates those on its source and retries while one reconnects.
 3. `swapped` → `migrating`: migrate and seed as the superuser into the new,
-   still fenced `app`. If either fails the journal stays at `migrating`; a
-   rerun drops that new `app` (its journaled OID; it was never reachable) and
-   swaps in a fresh database under the next attempt's name.
+   still fenced `app`. If either fails the journal stays at `migrating`. A
+   project command may have granted an app role `CONNECT` and write
+   privileges, and a client may have committed a write, so that attempt is
+   never dropped: a rerun (or an abort) records it in the ledger as
+   `app_failed_<ts>_<attempt>` and renames it to that name, then swaps in a
+   fresh database under the next attempt's name.
 4. `seeded` → `exposing`: `exposing` is journaled before the previous
    database's ACL is replayed (as the superuser, so every grant is recorded as
    the owner's, then compared exactly). From here the new database may have
@@ -128,14 +145,23 @@ encoding and locale of `app`, and whether main's preview was running. Then:
 
 Recovery reads `pg_database` by OID plus the journal phase, so a crash between
 any two statements resumes. A database is dropped only if this reset created
-it, its current OID equals the journaled OID under the same name, and it was
-never reachable. A database whose OID was not journaled before a crash (the
-window between `CREATE` and the journal write) is left alone and reported; the
-next attempt uses a new name. `db reset --restore-previous` aborts a pending
-reset before `seeded` (drops this reset's own database, renames the original
-back). From `seeded` on, and after a completed reset, it swaps the original
-(or newest previous database) back in and keeps the replacement as a newer
-`app_prev_<ts>`; that swap is journaled too and drops nothing.
+it, its current OID equals the journaled OID under the same name, and no
+project command ever ran on it. A database whose OID was not journaled before
+a crash (the window between `CREATE` and the journal write) is left alone and
+reported; the next attempt uses a new name. `db reset --restore-previous`
+aborts a pending reset before `seeded` (drops this reset's own database if
+migrate never started on it, otherwise keeps it as `app_failed_<ts>_<n>`;
+renames the original back). From `seeded` on, and after a completed reset, it
+swaps the original (or newest previous database) back in and keeps the
+replacement as a newer `app_prev_<ts>`; that swap is journaled too (with the
+ledger entry's OID) and drops nothing.
+
+Each ledger entry records whether its database ACL is verified: the original's
+is, and so is a replacement whose ACL replay completed. A replacement set
+aside before its replay is still fenced; a later `--restore-previous` promotes
+it only after checking that the current database's ACL can be carried over,
+and replays and compares it before the journal goes. Otherwise it refuses and
+changes nothing.
 
 Migrate and seed run after the swap, not before: the only way to aim them at a
 database is `DATABASE_URL`, and a project that reads its database name from
@@ -155,8 +181,9 @@ accepted, the bytes are kept). Every dump Lizardtail writes is plain
 each 64 KiB pipe chunk separately, corrupting multi-byte characters that
 crossed a boundary. Retention is opt-in through `database.keepBackups`: it
 keeps the newest N backup files and, separately, the newest N previous
-databases recorded in the ledger with the same name and OID. A database merely
-named like `app_prev_<ts>` is never pruned. Without the option everything is
+databases and the newest N failed attempts recorded in the ledger with the
+same name and OID. A database merely named like `app_prev_<ts>` or
+`app_failed_<ts>_<n>` is never pruned. Without the option everything is
 kept, and `import.sql` is never pruned.
 
 ## Consequences
@@ -166,11 +193,14 @@ main's later migrations. A feature with migrations, or any flow that writes (a
 login that stores a session, uploads that record rows), needs a fork before it
 works. Main's `down`, `refresh`, `finish`, migrations or `reset` interrupt shared
 sessions; a feature's `up`, `exec` or `refresh` starts main's database again and
-repairs the reader. Opting in restarts main's server once. When main switches
-back to `copy`, starting main's database (before any update action in `up`,
-`refresh`, `finish` or `db migrate`) disables the previously managed reader,
-and `up` of a feature still running on the shared URL fails with a hint to
-restart it (a private copy is created) or re-plan main. In
+repairs the reader. Opting in restarts main's server once (which also applies
+any `postgresql.conf` change that was only waiting for a restart). When main
+switches back to `copy`, starting main's database (before any update action in
+`up`, `refresh`, `finish` or `db migrate`) disables the previously managed
+reader, and `up` of a feature still running on the shared URL fails with a
+hint to restart it (a private copy is created) or re-plan main. The check
+compares what backs the URL (main's database shared, or a private copy), so a
+forked feature keeps running when main switches to `copy`. In
 main, non-superuser roles created after the last validation do not inherit the
 moved `PUBLIC` privileges. Table, column, `MAINTAIN` or sequence write grants to
 `PUBLIC` are not rewritten: they make Lizardtail refuse shared access until

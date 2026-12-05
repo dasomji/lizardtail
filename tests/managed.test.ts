@@ -626,7 +626,7 @@ test("shared read-only features refuse migrate until forked and report shared/fo
     await rm(temp, { recursive: true, force: true });
   }
 });
-test("main reset by swap-by-rename recovers from a crash between any two steps, never drops main's data or anything that was reachable", async () => {
+test("main reset by swap-by-rename recovers from a crash between any two steps, never drops main's data, anything reachable or anything a project command ran on", async () => {
   const { runReset, restorePrevious } = await import("../src/managed/reset.js");
   const ORIGINAL_ACL = "{=Tc/owner,owner=CTc/owner,app=c/owner}";
   const SETTINGS = 'search_path="$user", public, odd';
@@ -636,11 +636,13 @@ test("main reset by swap-by-rename recovers from a crash between any two steps, 
     acl: string;
     settings: string;
     exposed?: boolean;
+    /** A migrate or seed ran on it (it may hold a client's writes). */
+    ran?: boolean;
   };
   type World = {
     journal: any;
     dbs: Record<string, Db>;
-    ledger: Record<string, number>;
+    ledger: Record<string, { oid: number; acl: boolean }>;
     nextOid: number;
     running: boolean;
     drops: number[];
@@ -696,6 +698,7 @@ test("main reset by swap-by-rename recovers from a crash between any two steps, 
           app: "app",
           prev: `app_prev_${ts}`,
           reset: `app_reset_${ts}`,
+          failed: `app_failed_${ts}`,
         }),
         catalog: step("catalog", () =>
           Object.fromEntries(
@@ -706,15 +709,22 @@ test("main reset by swap-by-rename recovers from a crash between any two steps, 
           ),
         ),
         preflight: step("preflight", () => {}),
-        previous: step("previous", () =>
-          Object.keys(w.ledger)
-            .filter((k) => w.dbs[k]?.oid === w.ledger[k])
+        previous: step("previous", () => {
+          const name = Object.keys(w.ledger)
+            .filter(
+              (k) =>
+                k.startsWith("app_prev_") && w.dbs[k]?.oid === w.ledger[k].oid,
+            )
             .sort()
-            .at(-1),
-        ),
-        remember: step("remember", (name: string, oid: number) => {
-          w.ledger[name] = oid;
+            .at(-1);
+          return name && { name, ...w.ledger[name] };
         }),
+        remember: step(
+          "remember",
+          (name: string, oid: number, acl: boolean) => {
+            w.ledger[name] = { oid, acl };
+          },
+        ),
         forget: step("forget", (name: string) => {
           delete w.ledger[name];
         }),
@@ -736,6 +746,10 @@ test("main reset by swap-by-rename recovers from a crash between any two steps, 
         drop: step("drop", (name: string, oid: number) => {
           assert.equal(w.dbs[name]?.oid, oid);
           assert.ok(!w.dbs[name].exposed, `dropped reachable ${name}`);
+          assert.ok(
+            !w.dbs[name].ran,
+            `dropped ${name} after a project command`,
+          );
           w.drops.push(oid);
           delete w.dbs[name];
         }),
@@ -753,18 +767,25 @@ test("main reset by swap-by-rename recovers from a crash between any two steps, 
           // Settings are in place before migrate, and the database is fenced.
           assert.equal(w.dbs.app.settings, SETTINGS);
           assert.ok(!w.dbs.app.exposed);
+          w.dbs.app.ran = true;
           w.dbs.app.data = "migrated";
         }),
         seed: step("seed", () => {
           assert.equal(w.dbs.app.data, "migrated");
+          w.dbs.app.ran = true;
           w.dbs.app.data = "seeded";
         }),
         mark: step("mark", () => {}),
         copyAccess: step("copyAccess", (from: string, to: string) => {
-          assert.equal(w.journal.phase, "exposing");
+          assert.ok(
+            w.journal.phase === "exposing" || w.journal.replayAcl,
+            "ACL replayed outside exposing or a journaled restore",
+          );
+          assert.ok(w.dbs[from].exposed, `replaying a fenced ACL from ${from}`);
           w.dbs[to].acl = w.dbs[from].acl;
           w.dbs[to].exposed = true;
         }),
+        assertAclCopyable: step("assertAclCopyable", () => {}),
         retention: step("retention", () => {}),
         revalidate: step("revalidate", () => {}),
         log: (m: string) => void w.logs.push(m),
@@ -782,6 +803,7 @@ test("main reset by swap-by-rename recovers from a crash between any two steps, 
         acl: ORIGINAL_ACL,
         settings: SETTINGS,
         exposed: true,
+        ran: true,
       },
       app_prev_1000: {
         oid: 1,
@@ -791,7 +813,7 @@ test("main reset by swap-by-rename recovers from a crash between any two steps, 
         exposed: true,
       },
     });
-    assert.deepEqual(clean.ledger, { app_prev_1000: 1 });
+    assert.deepEqual(clean.ledger, { app_prev_1000: { oid: 1, acl: true } });
     assert.equal(clean.journal, null);
     assert.equal(clean.running, true);
     const finalState = (w: World, where: string) => {
@@ -818,20 +840,30 @@ test("main reset by swap-by-rename recovers from a crash between any two steps, 
           w.logs.some((l) => l.startsWith(`Left ${k} alone`)),
           `${where}: ${k} silently left`,
         );
-      // The ledger lists exactly the previous databases that exist.
+      // The ledger lists exactly the previous and failed databases that
+      // exist, and an ACL as verified only where it was replayed.
       assert.deepEqual(
-        w.ledger,
+        Object.fromEntries(
+          Object.entries(w.ledger).map(([k, v]) => [k, v.oid]),
+        ),
         Object.fromEntries(
           Object.entries(w.dbs)
-            .filter(([k]) => k.startsWith("app_prev_"))
+            .filter(([k]) => /^app_(prev|failed)_/.test(k))
             .map(([k, v]) => [k, v.oid]),
         ),
         where,
       );
+      for (const [k, v] of Object.entries(w.ledger))
+        assert.ok(!v.acl || w.dbs[k].exposed, `${where}: ${k} acl`);
       assert.equal(w.journal, null, where);
       assert.equal(w.running, true, where);
     };
-    const seen = { orphan: 0, exposingRestore: 0, unfencedResume: 0 };
+    const seen = {
+      orphan: 0,
+      exposingRestore: 0,
+      unfencedResume: 0,
+      failedKept: 0,
+    };
     for (let at = 0; at < clean.calls.length; at++) {
       for (const recovery of ["resume", "restore"] as const) {
         const w = fresh();
@@ -863,6 +895,10 @@ test("main reset by swap-by-rename recovers from a crash between any two steps, 
           assert.equal(w.dbs.app.data, "seeded", where);
           assert.equal(w.dbs.app.acl, ORIGINAL_ACL, where);
           assert.equal(w.dbs.app.settings, SETTINGS, where);
+          if (phase === "migrating" && w.dbs.app_failed_1000_1) {
+            seen.failedKept++;
+            assert.ok(!w.drops.includes(100), where);
+          }
           if (phase === "unfenced") {
             seen.unfencedResume++;
             assert.ok(!w.calls.includes("drop"), where);
@@ -881,7 +917,12 @@ test("main reset by swap-by-rename recovers from a crash between any two steps, 
             assert.equal(kept?.[1].data, "seeded", where);
           } else
             assert.deepEqual(
-              Object.keys(w.dbs).filter((k) => !k.startsWith("app_reset_")),
+              Object.keys(w.dbs).filter(
+                (k) =>
+                  !k.startsWith("app_reset_") &&
+                  // A migrate or seed ran on it: kept as a failed attempt.
+                  !(phase === "migrating" && k === "app_failed_1000_1"),
+              ),
               ["app"],
               where,
             );
@@ -891,6 +932,7 @@ test("main reset by swap-by-rename recovers from a crash between any two steps, 
     assert.ok(seen.orphan >= 2, `orphan cases: ${seen.orphan}`);
     assert.ok(seen.exposingRestore >= 1, "restore during exposing");
     assert.ok(seen.unfencedResume >= 1, "resume after unfence");
+    assert.ok(seen.failedKept >= 1, "failed attempt kept on resume");
 
     // A preflight refusal changes nothing and leaves no journal.
     const refused = fresh();
@@ -912,8 +954,9 @@ test("main reset by swap-by-rename recovers from a crash between any two steps, 
     assert.equal(early.journal, null);
     assert.equal(early.running, true);
 
-    // A failed seed keeps the journal; the rerun rebuilds a fresh database
-    // under a new attempt name, dropping only the unexposed one it created.
+    // A failed seed keeps the journal. A migration may have granted access
+    // and a client written meanwhile, so the rerun keeps that attempt as
+    // app_failed_<ts>_<n> (ledger, ACL unverified) and builds a fresh one.
     const seedFails = fresh();
     await assert.rejects(
       runReset(ops(seedFails, -1, "seed").ops),
@@ -922,11 +965,30 @@ test("main reset by swap-by-rename recovers from a crash between any two steps, 
     assert.equal(seedFails.journal.phase, "migrating");
     assert.equal(seedFails.dbs.app.data, "migrated");
     assert.equal(seedFails.dbs.app_prev_1000.oid, 1);
+    seedFails.dbs.app.data = "client-write";
     await runReset(ops(seedFails).ops);
     finalState(seedFails, "after failed seed");
-    assert.deepEqual(seedFails.drops, [100]);
+    assert.deepEqual(seedFails.drops, []);
     assert.equal(seedFails.dbs.app.oid, 101);
     assert.equal(seedFails.dbs.app.data, "seeded");
+    assert.equal(seedFails.dbs.app_failed_1000_1.data, "client-write");
+    assert.deepEqual(seedFails.ledger.app_failed_1000_1, {
+      oid: 100,
+      acl: false,
+    });
+    assert.match(
+      seedFails.logs.join("\n"),
+      /Kept the failed attempt as app_failed_1000_1/,
+    );
+    // Aborting such a reset keeps the attempt too and puts the original back.
+    const abortFailed = fresh();
+    await assert.rejects(runReset(ops(abortFailed, -1, "seed").ops));
+    abortFailed.dbs.app.data = "client-write";
+    await restorePrevious(ops(abortFailed).ops);
+    finalState(abortFailed, "abort after failed seed");
+    assert.equal(abortFailed.dbs.app.oid, 1);
+    assert.equal(abortFailed.dbs.app_failed_1000_1.data, "client-write");
+    assert.deepEqual(abortFailed.drops, []);
 
     // After a completed reset, restore-previous swaps without dropping: the
     // seeded database is kept as a newer previous database.
@@ -935,8 +997,65 @@ test("main reset by swap-by-rename recovers from a crash between any two steps, 
     await restorePrevious(ops(done).ops);
     assert.equal(done.dbs.app.oid, 1);
     assert.equal(done.dbs.app_prev_1001.oid, 100); // never reuses `from`'s name
-    assert.deepEqual(done.ledger, { app_prev_1001: 100 });
+    assert.deepEqual(done.ledger, { app_prev_1001: { oid: 100, acl: true } });
     assert.deepEqual(done.drops, []);
+
+    // Restore before the ACL replay keeps the fenced replacement with an
+    // unverified ACL; a second restore promotes it only together with a
+    // verified replay of the current database's ACL, also across crashes.
+    const fencedRestore = async (crashAt = -1) => {
+      const w = fresh();
+      await assert.rejects(runReset(ops(w, -1, "copyAccess").ops));
+      assert.equal(w.journal.phase, "exposing");
+      await restorePrevious(ops(w).ops);
+      assert.equal(w.dbs.app.oid, 1);
+      assert.deepEqual(w.ledger.app_prev_1001, { oid: 100, acl: false });
+      assert.ok(!w.dbs.app_prev_1001.exposed);
+      w.calls = [];
+      const first = ops(w, crashAt);
+      let finished = false;
+      void restorePrevious(first.ops).then(() => (finished = true));
+      await Promise.race([first.crash, new Promise((r) => setTimeout(r, 20))]);
+      if (!finished && w.journal) await restorePrevious(ops(w).ops);
+      return { w, finished };
+    };
+    for (let at = 0; ; at++) {
+      const { w, finished } = await fencedRestore(at);
+      if (w.dbs.app.oid === 1 && !w.journal) continue; // crashed before the journal
+      const where = `second restore, crash at ${at}`;
+      assert.equal(w.dbs.app.oid, 100, where);
+      assert.equal(w.dbs.app.acl, ORIGINAL_ACL, where);
+      assert.ok(w.dbs.app.exposed, where);
+      assert.deepEqual(w.drops, [], where);
+      assert.equal(w.journal, null, where);
+      if (finished) break;
+    }
+    // When the current ACL cannot be carried over, the restore refuses first.
+    {
+      const w = fresh();
+      await assert.rejects(runReset(ops(w, -1, "copyAccess").ops));
+      await restorePrevious(ops(w).ops);
+      const before = structuredClone(w.dbs);
+      await assert.rejects(
+        restorePrevious(ops(w, -1, "assertAclCopyable").ops),
+        /never had main's database ACL replayed .*assertAclCopyable failed\. Nothing was changed/,
+      );
+      assert.deepEqual(w.dbs, before);
+      assert.equal(w.journal, null);
+    }
+    // The restore uses the ledger's OID; a database recreated under the
+    // recorded name is refused before anything changes.
+    {
+      const w = structuredClone(clean);
+      const o = ops(w).ops;
+      o.previous = async () => ({ name: "app_prev_1000", oid: 7, acl: true });
+      await assert.rejects(
+        restorePrevious(o),
+        /no longer the database recorded/,
+      );
+      assert.equal(w.dbs.app.oid, 100);
+      assert.equal(w.journal, null);
+    }
     // A crash in that restore resumes from its own journal.
     let resumedRestores = 0;
     for (let at = 0; ; at++) {
@@ -990,6 +1109,160 @@ test("database settings are carried over as pg_dump writes them; unsafe lists re
     settingStatement("app", null, 'work_mem="8MB", x'),
     `ALTER DATABASE "app" SET "work_mem" TO '"8MB", x';`,
   );
+});
+test("list settings compare element by element, scalars exactly", async () => {
+  const { normalizeSettings } = await import("../src/managed/resources.js");
+  // FROM CURRENT can store a list without the space the server adds when it
+  // joins the elements of ALTER ... SET search_path TO 'public', 'pg_catalog'.
+  assert.deepEqual(
+    normalizeSettings([
+      { role: "r", config: ["search_path=public,pg_catalog", "work_mem=8MB"] },
+    ]),
+    normalizeSettings([
+      { role: "r", config: ["work_mem=8MB", "search_path=public, pg_catalog"] },
+    ]),
+  );
+  assert.notDeepEqual(
+    normalizeSettings([
+      { role: null, config: ["search_path=public,pg_catalog"] },
+    ]),
+    normalizeSettings([
+      { role: null, config: ["search_path=pg_catalog, public"] },
+    ]),
+  );
+  // Scalars stay exact, including a list-looking value of a scalar setting.
+  for (const [a, b] of [
+    ["application_name=a,b", "application_name=a, b"],
+    ["application_name=default", "application_name=DEFAULT"],
+  ])
+    assert.notDeepEqual(
+      normalizeSettings([{ role: null, config: [a] }]),
+      normalizeSettings([{ role: null, config: [b] }]),
+    );
+  // The role is part of the setting.
+  assert.notDeepEqual(
+    normalizeSettings([{ role: "a", config: ["work_mem=8MB"] }]),
+    normalizeSettings([{ role: null, config: ["work_mem=8MB"] }]),
+  );
+});
+test("hba opt-in checks the on-disk configuration first and never leaves main down", async () => {
+  const { applyHbaPolicy } = await import("../src/managed/readonly.js");
+  const world = (o: {
+    errors?: string[][];
+    pending?: boolean;
+    changed?: boolean;
+    failing?: string;
+  }) => {
+    const calls: string[] = [];
+    let marker = !!o.pending;
+    let i = 0;
+    const step =
+      <R>(name: string, fn: () => R) =>
+      async () => {
+        calls.push(name);
+        if (name === o.failing) throw Error(`${name} failed`);
+        return fn();
+      };
+    const ops = {
+      configErrors: step("configErrors", () => o.errors?.[i++] ?? []),
+      pending: step("pending", () => marker),
+      mark: step("mark", () => void (marker = true)),
+      unmark: step("unmark", () => void (marker = false)),
+      write: step("write", () => !!o.changed),
+      check: step("check", () => {}),
+      restart: step("restart", () => {}),
+      reload: step("reload", () => {}),
+      suspend: step("suspend", () => {}),
+      restore: step("restore", () => {}),
+      restoreStopped: step("restoreStopped", () => {}),
+    };
+    const validate = step("validate", () => {});
+    return { calls, ops, validate, marker: () => marker };
+  };
+  // Errors already on disk: refuse before writing or marking anything.
+  let w = world({ errors: [["pg_hba.conf line 3: invalid"]], changed: true });
+  await assert.rejects(
+    applyHbaPolicy(w.ops, w.validate),
+    /configuration on disk has errors \(pg_hba.conf line 3: invalid\)/,
+  );
+  assert.deepEqual(w.calls, ["configErrors"]);
+  // The candidate does not parse: put the previous file back, no restart.
+  w = world({ errors: [[], ["pg_hba.conf line 1: bad"]], changed: true });
+  await assert.rejects(applyHbaPolicy(w.ops, w.validate), /would not load/);
+  assert.deepEqual(w.calls.slice(-2), ["suspend", "restore"]);
+  assert.ok(!w.calls.includes("restart"));
+  // The server does not come back: the previous file goes back with the
+  // server stopped, and it is started again; the marker stays for a retry.
+  w = world({ changed: true, failing: "restart" });
+  await assert.rejects(
+    applyHbaPolicy(w.ops, w.validate),
+    /did not come back .*previous pg_hba.conf was put back/,
+  );
+  assert.deepEqual(w.calls.slice(-3), ["restart", "restoreStopped", "suspend"]);
+  assert.ok(!w.calls.includes("restore"));
+  assert.ok(w.marker());
+  // A new or changed block: marker before the write, one restart, cleared
+  // only after validation.
+  w = world({ changed: true });
+  await applyHbaPolicy(w.ops, w.validate);
+  assert.deepEqual(w.calls, [
+    "configErrors",
+    "pending",
+    "mark",
+    "write",
+    "configErrors",
+    "check",
+    "restart",
+    "validate",
+    "unmark",
+  ]);
+  // A failed validation drains readers, then restores; the marker stays.
+  w = world({ changed: true, failing: "validate" });
+  await assert.rejects(applyHbaPolicy(w.ops, w.validate));
+  assert.deepEqual(w.calls.slice(-3), ["validate", "suspend", "restore"]);
+  assert.ok(w.marker());
+  // A crash between replacing the file and restarting left the marker: the
+  // unchanged file is still restarted once.
+  w = world({ pending: true, changed: false });
+  await applyHbaPolicy(w.ops, w.validate);
+  assert.ok(w.calls.includes("restart") && !w.calls.includes("reload"));
+  assert.ok(!w.marker());
+  // Unchanged and nothing pending: a reload only.
+  w = world({ changed: false });
+  await applyHbaPolicy(w.ops, w.validate);
+  assert.ok(w.calls.includes("reload") && !w.calls.includes("restart"));
+  assert.ok(!w.marker());
+});
+test("reader probes require password authentication, not trust", async () => {
+  const { assertProbes } = await import("../src/managed/readonly.js");
+  const ok = {
+    allowed: 'FATAL:  role "lizardtail_readonly" is not permitted to log in',
+    wrong:
+      'FATAL:  password authentication failed for user "lizardtail_readonly"',
+    denied:
+      'FATAL:  pg_hba.conf rejects connection for host "127.0.0.1", user "lizardtail_readonly", database "postgres"',
+  };
+  assertProbes(ok);
+  // Under `trust` a wrong password reaches the login check just the same.
+  assert.throws(
+    () => assertProbes({ ...ok, wrong: ok.allowed }),
+    /a wrong password was not rejected/,
+  );
+  assert.throws(
+    () => assertProbes({ ...ok, denied: ok.allowed }),
+    /does not reject the shared read-only login outside app/,
+  );
+});
+test("a running feature's mode check compares what backs DATABASE_URL, not labels", async () => {
+  const { databaseBacking } = await import("../src/managed/resources.js");
+  // A forked feature keeps its private copy when main switches to copy mode.
+  assert.equal(databaseBacking("forked"), databaseBacking("copy"));
+  assert.notEqual(databaseBacking("shared-readonly"), databaseBacking("copy"));
+  assert.notEqual(
+    databaseBacking("shared-readonly"),
+    databaseBacking("forked"),
+  );
+  assert.equal(databaseBacking("main"), "main");
 });
 test("durable state writes are fsynced files that can also be removed", async () => {
   const { durable } = await import("../src/managed/system.js");

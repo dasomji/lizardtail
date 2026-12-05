@@ -26,8 +26,16 @@ const root = await mkdtemp(path.join(os.tmpdir(), "lt-shared-"));
 process.env.LIZARDTAIL_STATE_DIR = path.join(root, "s");
 process.env.LIZARDTAIL_HOST_CONFIG = path.join(root, "host.json");
 const { plan, down } = await import("../dist/managed/cli.js");
-const { stopResources, values, docker, restoreFile, assertCompleteDump } =
-  await import("../dist/managed/resources.js");
+const {
+  stopResources,
+  values,
+  docker,
+  restoreFile,
+  assertCompleteDump,
+  startDatabase,
+  restoreHbaStopped,
+  psql,
+} = await import("../dist/managed/resources.js");
 // Same pinned image as smoke-resources.mjs (verify:app preflights it there).
 const image =
   "postgres:17-bookworm@sha256:051f7b7b3abdd564d5d1bd1e8c4b9c1b6e77087d1dd22020ede611c096a272e0";
@@ -132,7 +140,7 @@ const settingsOf = async (superUrl, database) =>
 const lizardtailDatabases = async (superUrl) =>
   rows(
     withDb(superUrl, "postgres"),
-    "SELECT datname FROM pg_database WHERE datname ~ '^app_(prev|reset)_' ORDER BY datname",
+    "SELECT datname FROM pg_database WHERE datname ~ '^app_(prev|reset|failed)_' ORDER BY datname",
   );
 const execIn = (p, ...args) =>
   docker(p, ["exec", "-u", "postgres", container(p), "sh", "-c", ...args]);
@@ -255,8 +263,29 @@ CREATE OR REPLACE FUNCTION "Odd Schema".odd_tag() RETURNS text LANGUAGE sql AS $
   // many pipe-chunk boundaries inside multi-byte characters.
   instances.push([main, "main"]);
   await ok(main, "main", "plan");
-  await ok(main, "main", "db", "migrate");
   const mainPlan = await planOf(main, "main");
+  // A syntax error in main's pg_hba.conf before the first opt-in: the opt-in
+  // refuses without writing the file or restarting main (a restart would not
+  // come back), and main's migrate still succeeds.
+  await startDatabase(mainPlan);
+  const hbaFile = (await psql(mainPlan, "SHOW hba_file", "postgres")).trim();
+  const hbaText = () => execIn(mainPlan, `cat "$1"`, "sh", hbaFile);
+  const postmasterStart = async () =>
+    (
+      await psql(mainPlan, "SELECT pg_postmaster_start_time()", "postgres")
+    ).trim();
+  await execIn(mainPlan, `echo 'host bogus' >> "$1"`, "sh", hbaFile);
+  const brokenHba = await hbaText();
+  const bootBroken = await postmasterStart();
+  const refusedOptIn = await ok(main, "main", "db", "migrate");
+  assert.match(
+    refusedOptIn.stderr,
+    /Shared read-only access stays disabled: .*configuration on disk has errors \(pg_hba\.conf line \d+: /,
+  );
+  assert.equal(await hbaText(), brokenHba);
+  assert.equal(await postmasterStart(), bootBroken);
+  await assert.rejects(readFile(path.join(mainPlan.dir, "hba-restart.json")));
+  await execIn(mainPlan, `sed -i '/^host bogus$/d' "$1"`, "sh", hbaFile);
   const mainUrl = await url(main, "main");
   await query(
     mainUrl,
@@ -277,6 +306,9 @@ CREATE OR REPLACE FUNCTION "Odd Schema".odd_tag() RETURNS text LANGUAGE sql AS $
     "GRANT CONNECT ON DATABASE app TO smoke_delegate",
     "RESET ROLE",
     "ALTER ROLE smoke_app IN DATABASE app SET application_name = 'default'",
+    // Stored without the space the server puts between list elements.
+    "SELECT set_config('search_path', 'public,pg_catalog', false)",
+    "ALTER ROLE smoke_delegate IN DATABASE app SET search_path FROM CURRENT",
   ]);
   const appUrl = (() => {
     const x = new URL(mainUrl);
@@ -311,9 +343,22 @@ CREATE OR REPLACE FUNCTION "Odd Schema".odd_tag() RETURNS text LANGUAGE sql AS $
     ),
     ["t"],
   );
+  // The rollback for a server that does not come back from that restart:
+  // the previous file goes back with main's container stopped, then it starts.
+  await restoreHbaStopped(mainPlan, hbaFile);
+  assert.doesNotMatch(await hbaText(), /BEGIN lizardtail_readonly/);
+  await ok(feature, "feature", "exec", "--", "true");
+  assert.match(await hbaText(), /^# BEGIN lizardtail_readonly/);
   const bootOptedIn = await bootTime();
   await ok(feature, "feature", "exec", "--", "true");
   assert.equal(await bootTime(), bootOptedIn);
+  // A run interrupted between replacing the file and restarting left its
+  // marker: the next validation restarts although the file is unchanged.
+  const hbaMarker = path.join(mainPlan.dir, "hba-restart.json");
+  await writeFile(hbaMarker, "{}");
+  await ok(feature, "feature", "exec", "--", "true");
+  assert.notEqual(await bootTime(), bootOptedIn);
+  await assert.rejects(readFile(hbaMarker));
   assert.match(started.stderr, /read-only; run lizardtail db fork/);
   assert.equal(JSON.parse(started.stdout).database, "shared-readonly");
   const sharedUrl = await url(feature, "feature");
@@ -423,10 +468,9 @@ CREATE TABLE IF NOT EXISTS later (v text);
 
   // An hba error anywhere fails closed; the file is replaced atomically and
   // the previous version is kept beside it.
-  const hbaFile = (await rows(withDb(mainUrl, "postgres"), "SHOW hba_file"))[0];
   await execIn(mainPlan, `echo 'host bogus' >> "$1"`, "sh", hbaFile);
   await fails(
-    /pg_hba.conf has an error/,
+    /configuration on disk has errors \(pg_hba\.conf line/,
     feature,
     "feature",
     "exec",
@@ -597,10 +641,36 @@ CREATE TABLE IF NOT EXISTS later (v text);
   await fails(/Fix the cause and rerun/, main, "main", "db", "reset");
   assert.deepEqual(await lizardtailDatabases(mainUrl), [prevName]);
   assert.equal(await checksum(withDb(mainUrl, prevName)), mainSum);
-  // Abort: the original comes back exactly; this reset's database is dropped.
+  // A client commits a write to the attempt (as if a migration had granted
+  // it access). Abort: the original comes back exactly, and the attempt that
+  // ran migrate and seed is kept as app_failed_<ts>_1, never dropped.
+  await query(mainUrl, "INSERT INTO sample (value) VALUES ('client-write')");
   const aborted = await ok(main, "main", "db", "reset", "--restore-previous");
   assert.match(aborted.stderr, /Restored main's previous database/);
-  assert.deepEqual(await lizardtailDatabases(mainUrl), []);
+  const failedName = `app_failed_${pending.ts}_1`;
+  assert.match(
+    aborted.stderr,
+    new RegExp(`Kept the failed attempt as ${failedName}`),
+  );
+  assert.deepEqual(await lizardtailDatabases(mainUrl), [failedName]);
+  assert.deepEqual(
+    await rows(
+      withDb(mainUrl, failedName),
+      "SELECT count(*) FROM sample WHERE value = 'client-write'",
+    ),
+    ["1"],
+  );
+  assert.deepEqual(
+    JSON.parse(
+      await readFile(path.join(mainPlan.dir, "previous.json"), "utf8"),
+    ).databases.map((e) => [e.name, e.acl]),
+    [[failedName, false]],
+  );
+  // Inspected; dropped by hand (its stale ledger entry goes with retention).
+  await query(
+    withDb(mainUrl, "postgres"),
+    `DROP DATABASE ${failedName} WITH (FORCE)`,
+  );
   assert.equal(await checksum(mainUrl), mainSum);
   assert.equal(await aclOf(mainUrl, "app"), aclBefore);
   assert.deepEqual(await rows(appUrl, "SELECT 1"), ["1"]);
@@ -627,7 +697,19 @@ CREATE TABLE IF NOT EXISTS later (v text);
   assert.deepEqual(await rows(mainUrl, values_), ["seeded"]);
   assert.equal(await aclOf(mainUrl, "app"), aclBefore);
   assert.equal(await aclOf(mainUrl, previous), aclBefore);
-  assert.equal(await settingsOf(mainUrl, "app"), settingsBefore);
+  // The list stored as public,pg_catalog compares equal to the server's
+  // re-joined form.
+  assert.match(
+    settingsBefore,
+    /smoke_delegate:\{"search_path=public,pg_catalog"\}/,
+  );
+  assert.equal(
+    (await settingsOf(mainUrl, "app")).replace(
+      "search_path=public, pg_catalog",
+      "search_path=public,pg_catalog",
+    ),
+    settingsBefore,
+  );
   assert.equal(await settingsOf(mainUrl, previous), settingsBefore);
   assert.deepEqual(await rows(delegateUrl, "SELECT 1"), ["1"]);
   // keepBackups: 1 keeps the reset's extra dump only; it restores like an import.
@@ -687,16 +769,52 @@ CREATE TABLE IF NOT EXISTS later (v text);
   assert.deepEqual(await lizardtailDatabases(mainUrl), [previous]);
   await query(mainUrl, "DELETE FROM sample WHERE value = 'after-reset'");
 
-  // After a completed reset, --restore-previous swaps without dropping: the
-  // seeded database becomes a newer previous one and can be swapped back.
+  // --restore-previous at `seeded`, before the ACL replay: the new app is
+  // still fenced. It is kept (not dropped) as a newer previous database whose
+  // ACL the ledger records as unverified, and the original comes back.
+  const seededIds = await rows(
+    withDb(mainUrl, "postgres"),
+    `SELECT oid FROM pg_database WHERE datname IN ('app', '${previous}') ORDER BY datname = 'app' DESC`,
+  );
+  await query(withDb(mainUrl, "postgres"), [
+    "REVOKE ALL ON DATABASE app FROM PUBLIC, smoke_app, smoke_delegate, lizardtail_readonly",
+    "REVOKE CONNECT ON DATABASE app FROM postgres",
+  ]);
+  const fencedAcl = await aclOf(mainUrl, "app");
+  await writeFile(
+    path.join(mainPlan.dir, "reset.json"),
+    JSON.stringify({
+      kind: "reset",
+      phase: "seeded",
+      at: new Date().toISOString(),
+      ts: Number(previous.slice("app_prev_".length)),
+      running: false,
+      attempt: 1,
+      resetName: `${previous.replace("prev", "reset")}_1`,
+      resetOid: Number(seededIds[0]),
+      appOid: Number(seededIds[1]),
+    }),
+  );
   await ok(main, "main", "db", "reset", "--restore-previous");
   assert.equal(await checksum(mainUrl), mainSum);
   assert.equal(await aclOf(mainUrl, "app"), aclBefore);
+  const [setAside] = await lizardtailDatabases(mainUrl);
   assert.equal((await lizardtailDatabases(mainUrl)).length, 1);
+  assert.equal(await aclOf(mainUrl, setAside), fencedAcl);
+  assert.deepEqual(
+    JSON.parse(
+      await readFile(path.join(mainPlan.dir, "previous.json"), "utf8"),
+    ).databases.map((e) => [e.name, e.acl]),
+    [[setAside, false]],
+  );
   await ok(reader, "reader", "exec", "--", "true");
   assert.deepEqual(await rows(readerUrl, values_), ["main-data"]);
+  // A second restore promotes it only with main's ACL replayed onto it.
   await ok(main, "main", "db", "reset", "--restore-previous");
   assert.deepEqual(await rows(mainUrl, values_), ["seeded"]);
+  assert.equal(await aclOf(mainUrl, "app"), aclBefore);
+  assert.deepEqual(await rows(delegateUrl, "SELECT 1"), ["1"]);
+  assert.deepEqual(await rows(appUrl, "SELECT 1"), ["1"]);
   assert.equal(
     await checksum(withDb(mainUrl, (await lizardtailDatabases(mainUrl))[0])),
     mainSum,
@@ -733,6 +851,9 @@ CREATE TABLE IF NOT EXISTS later (v text);
       "reader",
       "up",
     );
+    // A forked feature keeps its private copy: copy mode still backs it the
+    // same way, so its up succeeds.
+    await ok(feature, "feature", "up");
   } finally {
     git(main, "checkout", "--", "lizardtail.project.json");
   }
@@ -823,7 +944,7 @@ CREATE TABLE IF NOT EXISTS later (v text);
   await fails(/finished/, feature, "feature", "exec", "--", "true");
 
   console.log(
-    "PASS: shared read-only access enforced by privilege (routines, large objects, temp, column and MAINTAIN grants, pg_authid, other databases, hba errors; no plaintext in server or service logs), main refresh drains readers, fork with exact non-ASCII clone, opt-in restarts main once for hba, swap-by-rename reset (delegated grants refused up front; original kept intact with its ACL; fenced new app incl. direct grants; settings incl. a 'default' value and a search_path a migration needs carried over before migrate; failed seed, mid-swap and post-unfence crashes recover; abort and completed --restore-previous; extra dump restores like an import), up repairs a running feature's reader, copy-mode main retires it and a running shared feature refuses the stale URL, ledger-only retention of backups and previous databases, unforked, forked and repeated finish",
+    "PASS: shared read-only access enforced by privilege (routines, large objects, temp, column and MAINTAIN grants, pg_authid, other databases, hba errors; no plaintext in server or service logs), main refresh drains readers, fork with exact non-ASCII clone, opt-in refuses a broken on-disk hba, restarts main once (marker retried, stopped-container rollback), swap-by-rename reset (delegated grants refused up front; original kept intact with its ACL; fenced new app incl. direct grants; settings incl. a 'default' value and a search_path a migration needs carried over before migrate; failed seed, mid-swap and post-unfence crashes recover; abort keeps the failed attempt with a client write; restore at seeded keeps the fenced replacement and a second restore replays the ACL; extra dump restores like an import), up repairs a running feature's reader, copy-mode main retires it and a running shared feature refuses the stale URL, ledger-only retention of backups and previous databases, unforked, forked and repeated finish",
   );
 } catch (error) {
   journeyError = error;
