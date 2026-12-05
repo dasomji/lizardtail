@@ -98,12 +98,17 @@ The runner builds this checkout's `dist` and invokes, in order:
    temporary tables, `nextval`, `SECURITY DEFINER` routines (also from a later
    migration), large-object creation and `pg_authid` are refused by privilege even
    after `SET default_transaction_read_only = off`; other databases are rejected by
-   `pg_hba`; a column grant to `PUBLIC` disables the login; the password never
-   appears in the statement log. `db migrate` asks for a fork; `db fork` restarts
-   the feature on an exact non-ASCII copy; a failed `db reset` and a dropped
-   database both resume without a new backup, the pinned backup restores to the
-   pre-reset checksum and `keepBackups` applies only after success; unforked and
-   forked features finish and a finished feature cannot fork.
+   `pg_hba`; column and `MAINTAIN` grants to `PUBLIC` and an hba error disable the
+   login; the password never appears in the statement log, `lizardtail logs` or
+   the service journal. Refreshing main ends a reader's session and its update
+   command asserts no reader is enabled or connected. `db migrate` asks for a
+   fork; `db fork` restarts the feature on an exact non-ASCII copy. A failed
+   `db reset` fences a role with a direct `CONNECT` grant, its pinned backup
+   restores data, database settings, owners and ACLs in a throwaway cluster; a
+   dropped database resumes without a new backup, the exact ACL comes back,
+   `keepBackups` applies only after success, and a journal left at `unfenced`
+   resumes without dropping main. Unforked and forked features finish, a repeated
+   finish leaves its journal unchanged and a finished feature cannot fork.
 
 Fixtures use temporary state/host config outside the checkout, exposure `none`
 and isolated port ranges. Only their recorded/labeled resources are cleaned.

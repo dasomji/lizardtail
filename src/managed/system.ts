@@ -139,6 +139,12 @@ export async function run(
     await stdout?.close();
   }
 }
+/** Replace every occurrence of each secret (diagnostics, logs, status). */
+export function redact(text: string, secrets: string[]) {
+  for (const secret of secrets)
+    if (secret.length >= 8) text = text.split(secret).join("[redacted]");
+  return text;
+}
 export async function free(port: number): Promise<boolean> {
   const probe = (address: string): Promise<boolean> =>
     new Promise((resolve) => {

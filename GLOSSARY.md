@@ -11,15 +11,19 @@
 - **Feature instance**: an instance other than `main`, normally tied to a worktree.
   The default label combines branch/root information; an explicit label can be used.
   Its processes, endpoints and writable data are independent of main.
-- **Shared read-only feature**: with `database.features: "shared-readonly"`, a
-  PostgreSQL feature instance that has not forked. Its `DATABASE_URL` reads main's
+- **Shared read-only feature**: with `database.features: "shared-readonly"` in
+  main's registered manifest, a PostgreSQL feature instance that has not forked. Its `DATABASE_URL` reads main's
   `app` database through the privilege-limited `lizardtail_readonly` login.
 - **Fork**: `lizardtail db fork`, the explicit creation of a shared feature's
   private database copy from main; afterwards the feature is **forked** and
   behaves like a copy-mode feature.
 - **Main reset**: `lizardtail db reset --instance main`; fences main, backs it up,
   recreates its database empty, migrates and runs `database.seed`. Its journal
-  `reset.json` marks a **pending reset** until it succeeds.
+  `reset.json` marks a **pending reset** and records the phase (`fencing`,
+  `backed-up`, `seeded`, `unfenced`) a rerun resumes from.
+- **Fence**: during a main reset, `app` accepts no non-superuser connections:
+  the read-only login is disabled and `CONNECT` is revoked from every
+  non-superuser grantee until the journaled ACL is restored.
 - **Automatic backup**: a `backup-<ms>.sql`/`.sqlite` file written to main's state
   directory by `finish` and main reset. Kept unless `database.keepBackups` is set.
   `import.sql` is not an automatic backup.

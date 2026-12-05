@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { Readable } from "node:stream";
 import {
   writeFile,
+  appendFile,
   readFile,
   rm,
   readdir,
@@ -17,6 +18,7 @@ import {
   ListObjectsV2Command,
 } from "@aws-sdk/client-s3";
 import { run, json, atomic, exists, registry, type Plan } from "./system.js";
+export { redact } from "./system.js";
 import {
   READONLY_ROLE,
   scramVerifier,
@@ -24,6 +26,8 @@ import {
   SUSPEND_SQL,
   TERMINATE_SQL,
   HBA_SCRIPT,
+  HBA_RESTORE_SCRIPT,
+  HBA_CHECK_SQL,
 } from "./readonly.js";
 export { READONLY_ROLE } from "./readonly.js";
 export const docker = (
@@ -198,10 +202,6 @@ export async function startDatabase(p: Plan, options: { fork?: boolean } = {}) {
   const readyFile = path.join(p.dir, "database.ready");
   if (!options.fork && (await databaseState(p)) === "shared-readonly") {
     const main = await mainPlan(p);
-    if (!sharedReadonly(main))
-      throw Error(
-        'Main\'s registered manifest does not set database.features "shared-readonly"; opt main in and run lizardtail plan --instance main first',
-      );
     await assertMainReady(main);
     await startDatabase(main);
     await ensureReadonly(main);
@@ -287,8 +287,15 @@ export async function assertNotFinished(p: Plan) {
   if (finished.stage === "cleaned")
     throw Error("Instance was finished; create a new --instance for new work");
 }
-const DUMP_COMPLETE = "-- PostgreSQL database dump complete";
-/** Fail unless `file` is a non-empty plain pg_dump that reached its end marker. */
+const TRAILER_BEGIN =
+  "-- Lizardtail: restore app's database ACL from before the reset fence";
+const TRAILER_END = "-- Lizardtail backup complete";
+/**
+ * Fail unless `file` is a complete plain pg_dump: it starts as one and its
+ * completion footer is the end of the file (followed only by the matching
+ * `\unrestrict` key that pg_dump 17.6+/16.10+ writes), so a truncated file
+ * whose data merely contains the footer text is refused.
+ */
 export async function assertCompleteDump(file: string) {
   const fh = await open(file, "r");
   try {
@@ -296,11 +303,26 @@ export async function assertCompleteDump(file: string) {
     if (!size) throw Error(`Empty dump: ${file}`);
     const head = Buffer.alloc(Math.min(size, 4096));
     await fh.read(head, 0, head.length, 0);
-    const tail = Buffer.alloc(Math.min(size, 4096));
+    const tail = Buffer.alloc(Math.min(size, 65536));
     await fh.read(tail, 0, tail.length, size - tail.length);
+    const headText = head.toString("utf8");
+    let end = tail.toString("utf8").trimEnd();
+    // A reset backup ends with Lizardtail's own block after pg_dump's footer.
+    if (end.endsWith(TRAILER_END)) {
+      const start = end.lastIndexOf(`\n${TRAILER_BEGIN}\n`);
+      if (start < 0) throw Error(`Incomplete or non-pg_dump file: ${file}`);
+      end = end.slice(0, start).trimEnd();
+    }
+    const key = /^\\restrict (\S+)$/m.exec(headText)?.[1];
+    if (key) {
+      const unrestrict = `\n\\unrestrict ${key}`;
+      if (!end.endsWith(unrestrict))
+        throw Error(`Incomplete or non-pg_dump file: ${file}`);
+      end = end.slice(0, -unrestrict.length).trimEnd();
+    }
     if (
-      !head.toString("utf8").includes("PostgreSQL database dump") ||
-      !tail.toString("utf8").includes(DUMP_COMPLETE)
+      !headText.includes("-- PostgreSQL database dump") ||
+      !end.endsWith("\n--\n-- PostgreSQL database dump complete\n--")
     )
       throw Error(`Incomplete or non-pg_dump file: ${file}`);
   } finally {
@@ -325,11 +347,16 @@ export async function dumpToFile(
     "--no-owner",
     "--no-acl",
   ],
+  trailer?: string,
 ) {
   const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {
     await docker(p, command, undefined, { stdoutFile: tmp });
     await assertCompleteDump(tmp);
+    if (trailer) {
+      await appendFile(tmp, `\n${TRAILER_BEGIN}\n${trailer}${TRAILER_END}\n`);
+      await assertCompleteDump(tmp);
+    }
     await rename(tmp, file);
   } catch (e) {
     await rm(tmp, { force: true });
@@ -376,21 +403,54 @@ export async function restoreFile(p: Plan, file: string, database = "app") {
     { stdinFile: file },
   );
 }
-/** Prove a dump restores cleanly into a scratch database before relying on it. */
-export async function verifyRestorable(p: Plan, file: string) {
-  try {
-    await restoreFile(p, file, "lizardtail_verify");
-  } finally {
-    await docker(p, [
+/** Full-fidelity dump of main's `app` for recovery: ownership, ACLs and database-level settings. */
+export const backupCommand = (p: Plan) => [
+  "exec",
+  name(p, "db"),
+  "pg_dump",
+  "-U",
+  "postgres",
+  "-d",
+  "app",
+  "--create",
+];
+// Restores a `--create` dump into a private, throwaway cluster inside the
+// instance's container (unix socket in a fresh mktemp directory, no TCP port),
+// with the source cluster's roles but not their passwords, then runs $1 there.
+// Main's own cluster never gets a scratch database; the cluster is always removed.
+const TEMP_CLUSTER_SCRIPT = `set -eu
+d=$(mktemp -d /tmp/lizardtail-verify.XXXXXX)
+cleanup() { pg_ctl -D "$d/data" -m immediate stop >/dev/null 2>&1 || true; rm -rf "$d"; }
+trap cleanup EXIT
+initdb -D "$d/data" -U postgres --auth=trust >/dev/null
+pg_ctl -D "$d/data" -o "-c listen_addresses= -k $d" -w -l "$d/log" start >/dev/null
+pg_dumpall -U postgres --roles-only --no-role-passwords | psql -X -q -h "$d" -U postgres -d postgres >/dev/null 2>&1 || true
+psql -X -q -v ON_ERROR_STOP=1 -h "$d" -U postgres -d postgres >/dev/null
+psql -X -At -v ON_ERROR_STOP=1 -h "$d" -U postgres -d app -c "$1"`;
+/** Restore a `--create` backup into a throwaway cluster and return `sql`'s output there. */
+export async function queryDump(p: Plan, file: string, sql = "SELECT 1") {
+  await assertCompleteDump(file);
+  return docker(
+    p,
+    [
       "exec",
-      name(p, "db"),
-      "dropdb",
-      "-U",
+      "-i",
+      "-u",
       "postgres",
-      "--if-exists",
-      "lizardtail_verify",
-    ]);
-  }
+      name(p, "db"),
+      "sh",
+      "-c",
+      TEMP_CLUSTER_SCRIPT,
+      "sh",
+      sql,
+    ],
+    undefined,
+    { stdinFile: file },
+  );
+}
+/** Prove a backup restores cleanly before relying on it. */
+export async function verifyRestorable(p: Plan, file: string) {
+  await queryDump(p, file);
 }
 export async function markDatabase(p: Plan) {
   if (p.project.database)
@@ -472,20 +532,38 @@ export async function importDump(p: Plan, file: string) {
   await markDatabase(p);
 }
 const READONLY_FILE = "readonly.json";
+/** Every shared read-only password in Lizardtail's private state, for redaction. */
+export async function sharedSecrets() {
+  const secrets: string[] = [];
+  for (const p of Object.values((await registry()).instances))
+    if (p.instance === "main") {
+      const ro = await json<{ password?: string }>(
+        path.join(p.dir, READONLY_FILE),
+        {},
+      ).catch(() => ({}) as { password?: string });
+      if (ro.password) secrets.push(ro.password);
+    }
+  return secrets;
+}
 export type DatabaseState = "main" | "copy" | "shared-readonly" | "forked";
 export const sharedReadonly = (p: Plan) =>
   p.project.database?.kind === "postgres" &&
   p.project.database.features === "shared-readonly";
-/** How an instance's DATABASE_URL is backed; a feature forks by gaining `database.ready`. */
+/**
+ * How an instance's DATABASE_URL is backed. The registered main's manifest
+ * decides the mode (a feature worktree may predate the option); a feature that
+ * already has a private copy (`database.ready`) keeps it.
+ */
 export async function databaseState(
   p: Plan,
 ): Promise<DatabaseState | undefined> {
   if (!p.project.database) return undefined;
   if (p.instance === "main") return "main";
-  if (!sharedReadonly(p)) return "copy";
-  return (await exists(path.join(p.dir, "database.ready")))
-    ? "forked"
-    : "shared-readonly";
+  const main = await mainPlan(p).catch(() => undefined);
+  const shared = main ? sharedReadonly(main) : sharedReadonly(p);
+  if (await exists(path.join(p.dir, "database.ready")))
+    return shared ? "forked" : "copy";
+  return shared ? "shared-readonly" : "copy";
 }
 export async function psql(p: Plan, sql: string, database = "app") {
   return docker(
@@ -508,11 +586,79 @@ export async function psql(p: Plan, sql: string, database = "app") {
     sql,
   );
 }
+const container = (p: Plan) => name(p, "db");
+/**
+ * Replace Lizardtail's pg_hba block atomically, reload, and check the rules the
+ * server parsed. Returns a function that puts the previous file back; it is
+ * also called here when the check fails.
+ */
+async function applyHba(main: Plan) {
+  const hba = (await psql(main, "SHOW hba_file", "postgres")).trim();
+  const restore = async () => {
+    await docker(main, [
+      "exec",
+      "-u",
+      "postgres",
+      container(main),
+      "sh",
+      "-c",
+      HBA_RESTORE_SCRIPT,
+      "sh",
+      hba,
+    ]);
+    await psql(main, "SELECT pg_reload_conf()", "postgres");
+  };
+  await docker(main, [
+    "exec",
+    "-u",
+    "postgres",
+    container(main),
+    "sh",
+    "-c",
+    HBA_SCRIPT,
+    "sh",
+    hba,
+  ]);
+  try {
+    await psql(main, "SELECT pg_reload_conf()", "postgres");
+    await psql(main, HBA_CHECK_SQL, "postgres");
+  } catch (e) {
+    await restore().catch(() => {});
+    throw e;
+  }
+  return restore;
+}
+// Connects as the read-only login over TCP inside main's container; the
+// password travels on stdin, never in arguments or the environment of docker.
+const PROBE_SCRIPT = `IFS= read -r PGPASSWORD; export PGPASSWORD
+exec psql -X -At -h 127.0.0.1 -U ${READONLY_ROLE} -d "$1" -c "SELECT 1"`;
+/** The loaded rules, not just the file: the reader reaches `app` and is rejected elsewhere. */
+async function probeReadonly(main: Plan, password: string) {
+  const probe = (database: string) =>
+    docker(
+      main,
+      ["exec", "-i", container(main), "sh", "-c", PROBE_SCRIPT, "sh", database],
+      password + "\n",
+    )
+      .then((out) => ({ ok: true, out }))
+      .catch((e) => ({ ok: false, out: String(e) }));
+  const allowed = await probe("app");
+  if (!allowed.ok || allowed.out.trim() !== "1")
+    throw Error(
+      `Shared read-only login cannot reach main's app database: ${allowed.out}`,
+    );
+  const denied = await probe("postgres");
+  if (denied.ok || !/pg_hba\.conf rejects connection/.test(denied.out))
+    throw Error(
+      `pg_hba.conf does not reject the shared read-only login outside app: ${denied.out}`,
+    );
+}
 /**
  * Create or re-validate main's read-only login and enable it only if every
- * check passes. The password stays in main's private state; the server only
- * receives a SCRAM verifier. On failure the login stays disabled and existing
- * read-only sessions are terminated.
+ * check passes: the hba rules as parsed, the privilege contract in one
+ * transaction, then real allowed and denied connections. The password stays
+ * in main's private state; the server only receives a SCRAM verifier. On
+ * failure the login is disabled, its sessions end and the hba file is restored.
  */
 export async function ensureReadonly(main: Plan) {
   if (main.instance !== "main" || !sharedReadonly(main))
@@ -520,55 +666,115 @@ export async function ensureReadonly(main: Plan) {
       'Shared read-only access requires main\'s manifest to set database.features "shared-readonly"',
     );
   await psql(main, SUSPEND_SQL, "postgres");
+  let restoreHba: (() => Promise<void>) | undefined;
   try {
-    const hba = (await psql(main, "SHOW hba_file", "postgres")).trim();
-    await docker(main, [
-      "exec",
-      "-u",
-      "postgres",
-      name(main, "db"),
-      "sh",
-      "-c",
-      HBA_SCRIPT,
-      "sh",
-      hba,
-    ]);
-    await psql(main, "SELECT pg_reload_conf()", "postgres");
+    restoreHba = await applyHba(main);
     const file = path.join(main.dir, READONLY_FILE);
     if (!(await exists(file)))
       await atomic(file, { password: randomBytes(24).toString("hex") });
     const { password } = await json<{ password: string }>(file);
     await psql(main, setupSql(scramVerifier(password)));
+    try {
+      await probeReadonly(main, password);
+    } catch (e) {
+      await restoreHba().catch(() => {});
+      throw e;
+    }
   } catch (e) {
-    await psql(main, TERMINATE_SQL, "postgres").catch(() => {});
+    await psql(main, SUSPEND_SQL + TERMINATE_SQL, "postgres").catch(() => {});
     throw e;
   }
 }
-/** Block new read-only logins and end existing ones (before main changes underneath them). */
-export async function suspendReadonly(main: Plan) {
-  await psql(main, SUSPEND_SQL + TERMINATE_SQL, "postgres");
+/** Terminate matching client sessions until none remain (they may take a moment to exit). */
+async function drain(main: Plan, where: string, what: string) {
+  for (let i = 0; ; i++) {
+    const left = Number(
+      (
+        await psql(
+          main,
+          `SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
+  WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND (${where});
+SELECT count(*) FROM pg_stat_activity
+  WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND (${where});
+`,
+          "postgres",
+        )
+      )
+        .trim()
+        .split("\n")
+        .at(-1),
+    );
+    if (!left) return;
+    if (i === 60) throw Error(`${what} did not exit; main was not changed`);
+    await new Promise((r) => setTimeout(r, 250));
+  }
 }
 /**
- * Fence main's app database: no read-only logins, no non-superuser CONNECT,
- * and no remaining sessions. Lizardtail's superuser (migrate/seed/dump) and the
- * operation lock pass the fence; main's own app is stopped by the caller.
+ * Disable new read-only logins and wait until existing ones are gone, before
+ * main changes underneath them. The next successful re-validation enables it.
+ */
+export async function suspendReadonly(main: Plan) {
+  await psql(main, SUSPEND_SQL, "postgres");
+  await drain(
+    main,
+    `usename = '${READONLY_ROLE}'`,
+    "Shared read-only sessions",
+  );
+}
+/** Main's `app` ACL (and owner) before a reset fences it, to restore exactly. */
+export async function databaseAccess(main: Plan) {
+  const [acl, owner] = (
+    await psql(
+      main,
+      "SELECT coalesce(datacl, acldefault('d', datdba))::text, pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'app'",
+      "postgres",
+    )
+  )
+    .trim()
+    .split("|");
+  return { acl: acl || null, owner: owner || null };
+}
+const who = (grantee: string) =>
+  `CASE WHEN ${grantee} = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(${grantee})) END`;
+const literal = (s: string) => `'${s.replace(/'/g, "''")}'`;
+/**
+ * Fence main's app database: no read-only logins, CONNECT revoked from every
+ * non-superuser grantee (PUBLIC and direct grants), and no remaining client
+ * sessions. Lizardtail's superuser (dump, migrate, seed) passes; main's own
+ * services are stopped by the caller. Fails closed if any non-superuser could
+ * still connect (e.g. a grant made by another grantor).
  */
 export async function fenceDatabase(main: Plan) {
   await psql(
     main,
-    `${SUSPEND_SQL}DO $$ BEGIN
-  IF EXISTS (SELECT FROM pg_database WHERE datname = 'app') THEN
-    REVOKE CONNECT ON DATABASE app FROM PUBLIC;
+    `${SUSPEND_SQL}DO $$ DECLARE x record; BEGIN
+  FOR x IN SELECT DISTINCT a.grantee FROM pg_database d,
+             aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
+           WHERE d.datname = 'app' AND a.privilege_type = 'CONNECT'
+             AND NOT coalesce((SELECT rolsuper FROM pg_roles WHERE oid = a.grantee), false) LOOP
+    EXECUTE format('REVOKE CONNECT ON DATABASE app FROM %s', ${who("x.grantee")});
+  END LOOP;
+  IF EXISTS (SELECT FROM pg_database WHERE datname = 'app')
+     AND EXISTS (SELECT FROM pg_roles WHERE NOT rolsuper
+                 AND has_database_privilege(oid, 'app', 'CONNECT')) THEN
+    RAISE EXCEPTION 'A non-superuser role can still connect to app; refusing to reset';
   END IF;
 END $$;
-SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
-  WHERE (datname = 'app' OR usename = '${READONLY_ROLE}') AND pid <> pg_backend_pid();
 `,
     "postgres",
   );
+  await drain(
+    main,
+    `datname = 'app' OR usename = '${READONLY_ROLE}'`,
+    "Sessions on main's database",
+  );
 }
-/** Replace main's database with an empty one, keeping the fence; callers stop main's apps first. */
-export async function recreateDatabase(p: Plan) {
+/**
+ * Replace main's database with an empty one that stays fenced: it is created
+ * with connections disallowed, loses PUBLIC's CONNECT, and only then accepts
+ * (superuser) connections for migrate and seed. Callers stop main's apps first.
+ */
+export async function recreateDatabase(p: Plan, owner?: string | null) {
   const db = p.project.database;
   if (!db) throw Error("No database");
   if (db.kind === "sqlite") {
@@ -581,20 +787,40 @@ export async function recreateDatabase(p: Plan) {
     130000
       ? " WITH (FORCE)"
       : "";
+  const ownerClause = owner
+    ? ` OWNER ${(await psql(p, `SELECT quote_ident(${literal(owner)})`, "postgres")).trim()}`
+    : "";
   await psql(
     p,
     `DROP DATABASE IF EXISTS app${force};
-CREATE DATABASE app;
+CREATE DATABASE app${ownerClause} ALLOW_CONNECTIONS false;
 REVOKE CONNECT ON DATABASE app FROM PUBLIC;
+ALTER DATABASE app ALLOW_CONNECTIONS true;
 `,
     "postgres",
   );
 }
-/** Lift the reset fence once main is complete again. */
-export async function unfenceDatabase(p: Plan) {
-  if (p.project.database?.kind === "postgres")
-    await psql(p, "GRANT CONNECT ON DATABASE app TO PUBLIC;", "postgres");
+/** Lift the reset fence: restore main's journaled database ACL exactly (default ACL if unknown). */
+export async function unfenceDatabase(p: Plan, acl?: string | null) {
+  if (p.project.database?.kind !== "postgres") return;
+  await psql(p, restoreAclSql(acl), "postgres");
 }
+/** Set app's database ACL to exactly `acl` (aclitem[] text; the default ACL if null). */
+export const restoreAclSql = (acl?: string | null) =>
+  `DO $$ DECLARE x record; orig aclitem[]; BEGIN
+  SELECT coalesce(${acl ? `${literal(acl)}::aclitem[]` : "NULL"}, acldefault('d', datdba)) INTO orig
+    FROM pg_database WHERE datname = 'app';
+  FOR x IN SELECT DISTINCT a.grantee FROM pg_database d,
+             aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
+           WHERE d.datname = 'app' LOOP
+    EXECUTE format('REVOKE ALL ON DATABASE app FROM %s', ${who("x.grantee")});
+  END LOOP;
+  FOR x IN SELECT * FROM aclexplode(orig) LOOP
+    EXECUTE format('GRANT %s ON DATABASE app TO %s%s', x.privilege_type, ${who("x.grantee")},
+                   CASE WHEN x.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END);
+  END LOOP;
+END $$;
+`;
 export const BACKUP = /^backup-(\d+)\.(sql|sqlite)$/;
 /** Keep the newest `keep` automatic backups; never touches import.sql or other files. */
 export async function pruneBackups(dir: string, keep: number) {
@@ -620,13 +846,26 @@ export async function applyRetention(p: Plan) {
 /** Write a private, complete backup of main's database, then apply retention. */
 export async function backupDatabase(
   p: Plan,
-  options: { verify?: boolean; retention?: boolean } = {},
+  options: {
+    verify?: boolean;
+    retention?: boolean;
+    /**
+     * The database ACL from before a reset fence: the backup then ends with a
+     * block restoring it, so the fence's revocations are not what it keeps.
+     */
+    acl?: string | null;
+  } = {},
 ) {
   const db = p.project.database;
   if (!db) return undefined;
   let file: string;
   if (db.kind === "postgres") {
-    file = await dumpToFile(p, path.join(p.dir, `backup-${Date.now()}.sql`));
+    file = await dumpToFile(
+      p,
+      path.join(p.dir, `backup-${Date.now()}.sql`),
+      backupCommand(p),
+      options.acl ? restoreAclSql(options.acl) : undefined,
+    );
     if (options.verify) await verifyRestorable(p, file);
   } else {
     file = path.join(p.dir, `backup-${Date.now()}.sqlite`);

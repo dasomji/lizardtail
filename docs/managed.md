@@ -27,17 +27,30 @@ lizardtail down                       # retains data and URL reservations
 lizardtail finish --pr 123            # merged exact head, clean feature and main required
 ```
 
-`lizardtail db reset --instance main` rebuilds main from `database.seed`. It stops
-main's preview, fences the `app` database (read-only login disabled, `CONNECT`
-revoked from `PUBLIC`, sessions terminated), writes a complete backup and proves it
-restores into a scratch database, then records `reset.json`. It drops and recreates
-the database, migrates and seeds as the superuser, lifts the fence and restarts
-main if it was running. If anything fails, `reset.json` stays: features neither
-connect nor fork, main's `up`, `db migrate` and `finish` refuse, and nothing is
-pruned. Rerunning `db reset` resumes from the journal (also after a crash between
-drop and create) and never backs up the empty or partial database; the pre-reset
-backup stays pinned. Forks are independent and unaffected. Superuser clients
-outside Lizardtail are not fenced.
+`lizardtail db reset --instance main` rebuilds main from `database.seed`. It first
+journals `reset.json` (main's database ACL and owner, whether its preview was
+running), then stops the preview and fences `app`: the read-only login is
+disabled, `CONNECT` is revoked from every non-superuser grantee and Lizardtail
+waits until no client session remains. It writes a full-fidelity backup
+(`pg_dump --create`: owners, ACLs, database settings, plus a closing block that
+restores the pre-fence database ACL) and proves it restores in a throwaway
+cluster inside main's container. Only then does it drop and recreate the database
+(connections disallowed until `CONNECT` is revoked), migrate and seed as the
+superuser, restore the journaled ACL, re-enable shared readers and restart main if
+it was running. A failure before the drop puts main back as it was. A failure
+after it keeps `reset.json`: features neither connect nor fork, main's `up`,
+`exec`, `refresh`, `db migrate` and `finish` refuse, and nothing is pruned.
+Rerunning `db reset` resumes from the recorded phase, never backs up the empty or
+partial database and never drops main again once the seed completed; the
+pre-reset backup stays pinned. Forks are independent and unaffected. To restore a
+backup by hand, stop main, drop `app` as `postgres`, and feed the file to
+`psql -U postgres -d postgres` in main's container.
+
+Shared read-only mode protects main against accidental writes from unforked
+features and against data loss during reset, finish and retention. It does not
+defend against a hostile local client with superuser credentials; see
+[ADR 0004](adr/0004-shared-readonly-main-database-with-explicit-fork.md) for the
+accepted residual risks.
 
 `db import` is only for an uninitialized PostgreSQL main. Verify the source is
 **development** before invoking it. It copies data without changing the remote
@@ -76,9 +89,12 @@ feature resources. It does not merge feature data rows into main or remove Git
 worktrees. Its journal is `finish.json` in the instance state directory. If main
 fails, feature resources remain. Review main in the browser before removing the
 feature worktree. An unforked shared feature has no database to remove. Backups
-are streamed to a private temporary file, checked for pg_dump's completion marker
-and renamed into place. They are kept indefinitely unless `database.keepBackups`
-is set; `import.sql` is never pruned. Lizardtail 0.2.0 and earlier decoded dump
+are streamed to a private temporary file, checked to end with pg_dump's completion
+footer and renamed into place. They are kept indefinitely unless `database.keepBackups`
+is set (`.sqlite` backups follow the same setting); `import.sql` is never
+pruned. Lizardtail redacts the shared read-only password from its own errors,
+`status`, `doctor`, `logs` and the captured output of shared features'
+services; output of an explicit `lizardtail exec` is passed through unchanged. Lizardtail 0.2.0 and earlier decoded dump
 output chunk by chunk, so their `backup-*.sql` files, feature clones, and both
 `import.sql` and main's data from `db import --source-env-file` can contain U+FFFD
 where a multi-byte character crossed a 64 KiB pipe boundary. Treat those backups

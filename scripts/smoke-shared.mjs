@@ -26,7 +26,7 @@ const root = await mkdtemp(path.join(os.tmpdir(), "lt-shared-"));
 process.env.LIZARDTAIL_STATE_DIR = path.join(root, "s");
 process.env.LIZARDTAIL_HOST_CONFIG = path.join(root, "host.json");
 const { plan, down } = await import("../dist/managed/cli.js");
-const { stopResources, values, docker } =
+const { stopResources, values, docker, queryDump } =
   await import("../dist/managed/resources.js");
 // Same pinned image as smoke-resources.mjs (verify:app preflights it there).
 const image =
@@ -87,50 +87,26 @@ const denied = async (u, sql, code = "42501") =>
     return true;
   });
 const values_ = "SELECT DISTINCT value FROM sample ORDER BY 1";
-const checksum = async (u) =>
-  (
-    await rows(
-      u,
-      "SELECT md5(string_agg(value || '|' || coalesce(note, ''), ',' ORDER BY id)) FROM sample",
-    )
-  )[0];
+const CHECKSUM =
+  "SELECT md5(string_agg(value || '|' || coalesce(note, ''), ',' ORDER BY id)) FROM sample";
+const checksum = async (u) => (await rows(u, CHECKSUM))[0];
 const backupsIn = async (dir) =>
   (await readdir(dir))
     .filter((f) => /^backup-\d+\.sql$/.test(f))
     .sort((a, b) => Number(a.match(/\d+/)[0]) - Number(b.match(/\d+/)[0]));
 const container = (p) => `lizardtail-${p.id}-db`;
-// Restore a dump file into a scratch database and return its checksum.
-const restoredChecksum = async (mainPlan, superUrl, file) => {
-  await query(withDb(superUrl, "postgres"), [
-    "DROP DATABASE IF EXISTS smoke_restore",
-    "CREATE DATABASE smoke_restore",
-  ]);
-  await docker(
-    mainPlan,
-    [
-      "exec",
-      "-i",
-      container(mainPlan),
-      "psql",
-      "-X",
-      "-q",
-      "-v",
-      "ON_ERROR_STOP=1",
-      "-U",
-      "postgres",
-      "-d",
-      "smoke_restore",
-    ],
-    undefined,
-    { stdinFile: file },
-  );
-  const sum = await checksum(withDb(superUrl, "smoke_restore"));
-  await query(
-    withDb(superUrl, "postgres"),
-    "DROP DATABASE smoke_restore WITH (FORCE)",
-  );
-  return sum;
-};
+// Restore a full-fidelity backup into a throwaway cluster and query it there.
+const restored = async (mainPlan, file, sql = CHECKSUM) =>
+  (await queryDump(mainPlan, file, sql)).trim();
+const appAcl = async (superUrl) =>
+  (
+    await rows(
+      withDb(superUrl, "postgres"),
+      "SELECT datacl::text FROM pg_database WHERE datname = 'app'",
+    )
+  )[0];
+const execIn = (p, ...args) =>
+  docker(p, ["exec", "-u", "postgres", container(p), "sh", "-c", ...args]);
 
 await writeFile(
   process.env.LIZARDTAIL_HOST_CONFIG,
@@ -177,7 +153,7 @@ try {
   git(main, "config", "user.email", "lizardtail-test@example.invalid");
   await writeFile(
     path.join(main, "server.cjs"),
-    "require('http').createServer((q,r)=>r.end('ready')).listen(Number(process.env.PORT),'127.0.0.1')",
+    "console.log('db', process.env.DATABASE_URL);require('http').createServer((q,r)=>r.end('ready')).listen(Number(process.env.PORT),'127.0.0.1')",
   );
   // Migrations live outside the checkout so later ones keep main clean for finish.
   await writeFile(
@@ -206,6 +182,15 @@ CREATE OR REPLACE FUNCTION bump() RETURNS void LANGUAGE sql SECURITY DEFINER
           "INSERT INTO sample (value) VALUES ('seeded')",
         ],
       },
+      // Every main update runs with the read-only login disabled and drained
+      // (on a shared feature this runs as the reader itself and is skipped).
+      update: [
+        [
+          "node",
+          wire,
+          "DO $$ BEGIN IF current_user = 'postgres' AND (EXISTS (SELECT FROM pg_stat_activity WHERE usename = 'lizardtail_readonly') OR (SELECT rolcanlogin FROM pg_roles WHERE rolname = 'lizardtail_readonly')) THEN RAISE EXCEPTION 'shared readers active during update'; END IF; END $$",
+        ],
+      ],
       services: {
         web: {
           command: ["node", "server.cjs"],
@@ -247,6 +232,19 @@ CREATE OR REPLACE FUNCTION bump() RETURNS void LANGUAGE sql SECURITY DEFINER
     "INSERT INTO sample (value, note) SELECT 'main-data', repeat('€😀é', g) FROM generate_series(1, 400) g",
   );
   const mainSum = await checksum(mainUrl);
+  // Database-level setting and a direct CONNECT grant: backups keep both, the
+  // reset fence revokes the grant and lifting it restores the exact ACL.
+  await query(withDb(mainUrl, "postgres"), [
+    "ALTER DATABASE app SET work_mem = '8MB'",
+    "CREATE ROLE smoke_app LOGIN PASSWORD 'smoke-app-password'",
+    "GRANT CONNECT ON DATABASE app TO smoke_app",
+  ]);
+  const appUrl = (() => {
+    const x = new URL(mainUrl);
+    x.username = "smoke_app";
+    x.password = "smoke-app-password";
+    return x.href;
+  })();
   // Statement logging on: the read-only password must never reach the server log.
   await query(mainUrl, [
     "ALTER SYSTEM SET log_statement = 'all'",
@@ -277,6 +275,19 @@ CREATE OR REPLACE FUNCTION bump() RETURNS void LANGUAGE sql SECURITY DEFINER
     "shared-readonly",
   );
   assert.doesNotMatch(JSON.stringify(status), new RegExp(password));
+  // The service printed its DATABASE_URL: captured logs carry it redacted.
+  const serviceLogs = (await ok(feature, "feature", "logs")).stdout;
+  assert.match(
+    serviceLogs,
+    /db postgresql:\/\/lizardtail_readonly:\[redacted\]@/,
+  );
+  assert.doesNotMatch(serviceLogs, new RegExp(password));
+  const journal = spawnSync(
+    "journalctl",
+    ["--user", "-u", featurePlan.unit, "--no-pager"],
+    { encoding: "utf8" },
+  );
+  assert.doesNotMatch(journal.stdout, new RegExp(password));
   const logs = spawnSync(
     "docker",
     ["--context", mainPlan.host.dockerContext, "logs", container(mainPlan)],
@@ -346,6 +357,49 @@ CREATE TABLE IF NOT EXISTS later (v text);
   await ok(feature, "feature", "exec", "--", "true");
   assert.deepEqual(await rows(sharedUrl, "SELECT 1"), ["1"]);
 
+  // MAINTAIN (PostgreSQL 17) is a write path too: fail closed.
+  await query(mainUrl, "GRANT MAINTAIN ON sample TO PUBLIC");
+  await fails(/can maintain sample/, feature, "feature", "exec", "--", "true");
+  await query(mainUrl, "REVOKE MAINTAIN ON sample FROM PUBLIC");
+
+  // An hba error anywhere fails closed; the file is replaced atomically and
+  // the previous version is kept beside it.
+  const hbaFile = (await rows(withDb(mainUrl, "postgres"), "SHOW hba_file"))[0];
+  await execIn(mainPlan, `echo 'host bogus' >> "$1"`, "sh", hbaFile);
+  await fails(
+    /pg_hba.conf has an error/,
+    feature,
+    "feature",
+    "exec",
+    "--",
+    "true",
+  );
+  await denied(sharedUrl, "SELECT 1", "28000");
+  await execIn(mainPlan, `sed -i '/^host bogus$/d' "$1"`, "sh", hbaFile);
+  await ok(feature, "feature", "exec", "--", "true");
+  assert.match(
+    await execIn(
+      mainPlan,
+      `ls "$1.lizardtail.prev" && head -1 "$1"`,
+      "sh",
+      hbaFile,
+    ),
+    /lizardtail\.prev\n# BEGIN lizardtail_readonly/,
+  );
+
+  // Refreshing main: the update command itself asserts that the read-only
+  // login is disabled and its sessions are gone; afterwards readers rejoin.
+  const reading = query(sharedUrl, "SELECT pg_sleep(120)", {
+    timeoutMs: 300000,
+  }).then(
+    () => "completed",
+    (e) => e.code ?? e.message,
+  );
+  await new Promise((r) => setTimeout(r, 1000));
+  await ok(main, "main", "refresh");
+  assert.equal(await reading, "57P01");
+  assert.deepEqual(await rows(sharedUrl, "SELECT 1"), ["1"]);
+
   // Explicit fork: private copy through the clone path, running app restarted.
   const forked = await ok(feature, "feature", "db", "fork");
   assert.equal(JSON.parse(forked.stdout).database, "forked");
@@ -377,6 +431,8 @@ CREATE TABLE IF NOT EXISTS later (v text);
   for (const n of [1, 2, 3])
     await writeFile(path.join(mainPlan.dir, `backup-${n}.sql`), "old");
   await writeFile(path.join(mainPlan.dir, "import.sql"), "kept");
+  const aclBefore = await appAcl(mainUrl);
+  assert.match(aclBefore, /smoke_app=\w*c\w*\//);
   const sleeping = query(readerUrl, "SELECT pg_sleep(120)", {
     timeoutMs: 300000,
   }).then(
@@ -397,11 +453,25 @@ CREATE TABLE IF NOT EXISTS later (v text);
     "backup-3.sql",
     pinned,
   ]);
+  assert.equal(pending.phase, "backed-up");
+  assert.equal(pending.verified, true);
+  assert.equal(pending.running, true);
+  assert.equal(pending.acl, aclBefore);
+  // The pinned backup restores with data, database settings, owners and ACLs.
+  assert.equal(await restored(mainPlan, pending.backup), mainSum);
   assert.equal(
-    await restoredChecksum(mainPlan, mainUrl, pending.backup),
-    mainSum,
+    await restored(
+      mainPlan,
+      pending.backup,
+      "SELECT (SELECT array_to_string(setconfig, ',') FROM pg_db_role_setting WHERE setdatabase = (SELECT oid FROM pg_database WHERE datname = 'app') AND setrole = 0) || ' ' || (SELECT tableowner FROM pg_tables WHERE tablename = 'sample') || ' ' || has_table_privilege('lizardtail_readonly', 'sample', 'SELECT') || ' ' || has_database_privilege('smoke_app', 'app', 'CONNECT')",
+    ),
+    "work_mem=8MB postgres true true",
   );
+  // Fenced: neither the shared login nor a role with a direct grant connects.
   await denied(readerUrl, "SELECT 1", "28000");
+  await denied(appUrl, "SELECT 1", "42501");
+  await fails(/did not complete/, main, "main", "exec", "--", "true");
+  await fails(/did not complete/, main, "main", "refresh");
   await fails(/did not complete/, reader, "reader", "exec", "--", "true");
   await fails(/did not complete/, main, "main", "up");
   // Crash between DROP and CREATE: the retry must recreate, not back up.
@@ -417,10 +487,9 @@ CREATE TABLE IF NOT EXISTS later (v text);
   const resumed = await ok(main, "main", "db", "reset");
   assert.match(resumed.stderr, /Resuming the interrupted reset/);
   assert.deepEqual(await backupsIn(mainPlan.dir), [pinned]); // keepBackups: 1
-  assert.equal(
-    await restoredChecksum(mainPlan, mainUrl, pending.backup),
-    mainSum,
-  );
+  assert.equal(await restored(mainPlan, pending.backup), mainSum);
+  assert.equal(await appAcl(mainUrl), aclBefore); // exact ACL, direct grant back
+  assert.deepEqual(await rows(appUrl, "SELECT 1"), ["1"]);
   assert.equal(
     await readFile(path.join(mainPlan.dir, "import.sql"), "utf8"),
     "kept",
@@ -431,6 +500,26 @@ CREATE TABLE IF NOT EXISTS later (v text);
   await denied(readerUrl, rw("INSERT INTO sample (value) VALUES ('x')"));
   await denied(readerUrl, rw("SELECT bump2()"));
   assert.deepEqual(await rows(forkUrl, values_), ["feature-data"]);
+  // Crash after the fence was lifted but before the journal was removed: the
+  // rerun only cleans up and never drops main again.
+  await query(mainUrl, "INSERT INTO sample (value) VALUES ('after-reset')");
+  await writeFile(
+    path.join(mainPlan.dir, "reset.json"),
+    JSON.stringify({
+      ...pending,
+      phase: "unfenced",
+      running: false,
+      acl: await appAcl(mainUrl),
+    }),
+  );
+  await fails(/did not complete/, main, "main", "up");
+  const cleaned = await ok(main, "main", "db", "reset");
+  assert.match(
+    cleaned.stderr,
+    /Resuming the interrupted reset at phase unfenced/,
+  );
+  assert.deepEqual(await rows(mainUrl, values_), ["after-reset", "seeded"]);
+  await query(mainUrl, "DELETE FROM sample WHERE value = 'after-reset'");
 
   // Finishing an unforked feature: main updated and backed up, nothing to drop.
   git(main, "worktree", "add", "-b", "integrate", merger);
@@ -462,14 +551,21 @@ CREATE TABLE IF NOT EXISTS later (v text);
   assert.equal(afterFinish.length, 1);
   assert.notEqual(afterFinish[0], pinned);
   assert.equal(
-    await restoredChecksum(
-      mainPlan,
-      mainUrl,
-      path.join(mainPlan.dir, afterFinish[0]),
-    ),
+    await restored(mainPlan, path.join(mainPlan.dir, afterFinish[0])),
     await checksum(mainUrl),
   );
   assert.notEqual((await lt(reader, "reader", "up")).code, 0);
+  // Finish is terminal: a repeat returns early without rewriting the journal.
+  const finishJournal = await readFile(
+    path.join(readerDir, "finish.json"),
+    "utf8",
+  );
+  const again = await ok(reader, "reader", "finish", "--pr", "1");
+  assert.match(again.stderr, /already finished/);
+  assert.equal(
+    await readFile(path.join(readerDir, "finish.json"), "utf8"),
+    finishJournal,
+  );
 
   // Finishing a forked feature removes its private container and volume only.
   await merged("feature", 2);
@@ -492,7 +588,7 @@ CREATE TABLE IF NOT EXISTS later (v text);
   await fails(/finished/, feature, "feature", "db", "fork");
   await fails(/finished/, feature, "feature", "exec", "--", "true");
   console.log(
-    "PASS: shared read-only access enforced by privilege (routines, large objects, temp, column grants, pg_authid, other databases; no plaintext in logs), fork with exact non-ASCII clone, journaled reset (failed seed and dropped database recover with pinned, restorable backup), opt-in retention, unforked and forked finish",
+    "PASS: shared read-only access enforced by privilege (routines, large objects, temp, column and MAINTAIN grants, pg_authid, other databases, hba errors; no plaintext in server or service logs), main refresh drains readers, fork with exact non-ASCII clone, journaled reset (fence incl. direct grants, failed seed, dropped database and post-unfence crash recover; pinned full-fidelity backup restores data, settings, owners and ACLs), opt-in retention, unforked, forked and repeated finish",
   );
 } catch (error) {
   journeyError = error;

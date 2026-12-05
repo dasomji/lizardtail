@@ -337,8 +337,16 @@ test("backup retention keeps the newest automatic backups and never import.sql",
   }
 });
 test("read-only setup sends only a SCRAM verifier, grants explicit reads and enables LOGIN last", async () => {
-  const { setupSql, scramVerifier, validateSql, SUSPEND_SQL, HBA_RULES } =
-    await import("../src/managed/readonly.js");
+  const {
+    setupSql,
+    scramVerifier,
+    validateSql,
+    SUSPEND_SQL,
+    HBA_RULES,
+    HBA_CHECK_SQL,
+    HBA_SCRIPT,
+    HBA_RESTORE_SCRIPT,
+  } = await import("../src/managed/readonly.js");
   const password = "ab".repeat(24);
   // The verifier for a fixed salt matches an independent SCRAM derivation.
   const { createHash, createHmac, pbkdf2Sync } = await import("node:crypto");
@@ -375,11 +383,29 @@ test("read-only setup sends only a SCRAM verifier, grants explicit reads and ena
     "has_any_column_privilege(r, c.oid, 'UPDATE')",
     "has_any_column_privilege(r, c.oid, 'INSERT')",
     "lo_compat_privileges",
-    "pg_catalog.pg_authid",
-    "pg_hba_file_rules",
+    "has_any_column_privilege(r, 'pg_catalog.pg_authid', 'SELECT')",
+    "has_table_privilege($1, c.oid, 'MAINTAIN')",
     "has_server_privilege",
   ])
     assert.ok(validateSql.includes(check), check);
+  // The hba check runs inside the same transaction, before LOGIN, and orders
+  // rules across include files (rule_number) on PostgreSQL 16+.
+  assert.ok(sql.indexOf(HBA_CHECK_SQL) < sql.indexOf("LOGIN;\nCOMMIT"));
+  assert.match(HBA_CHECK_SQL, /ORDER BY rule_number/);
+  assert.match(HBA_CHECK_SQL, /file_name = current_setting\('hba_file'\)/);
+  assert.match(HBA_CHECK_SQL, /error IS NOT NULL/);
+  // Atomic hba replacement: temp file beside the live one, previous kept.
+  assert.match(
+    HBA_SCRIPT,
+    /cp -p "\$f" "\$f\.lizardtail\.prev"\nmv -f "\$tmp" "\$f"$/,
+  );
+  assert.match(HBA_RESTORE_SCRIPT, /mv -f "\$tmp" "\$f"$/);
+  // TEMPORARY and EXECUTE go back only to roles that effectively held them.
+  assert.match(
+    sql,
+    /had := ARRAY\(SELECT quote_ident\(rolname\)[^;]*has_database_privilege\(oid, current_database\(\), 'TEMPORARY'\)\);\n\s*EXECUTE format\('REVOKE TEMPORARY/,
+  );
+  assert.doesNotMatch(sql, /FOR o IN SELECT/);
   assert.deepEqual(HBA_RULES, [
     "host app lizardtail_readonly all scram-sha-256",
     "host all lizardtail_readonly all reject",
@@ -531,7 +557,8 @@ test("shared read-only features refuse migrate until forked and report shared/fo
     );
     // Forking an already forked feature is a no-op rather than a reclone.
     JSON.parse(await lt("db", "fork", "--instance", "feature"));
-    // Copy mode keeps per-feature private copies and has nothing to fork.
+    // Main's registered manifest decides: a worktree whose own (older)
+    // manifest says "copy" still gets shared access while main opts in.
     await writeFile(
       path.join(temp, "lizardtail.project.json"),
       JSON.stringify({
@@ -539,22 +566,25 @@ test("shared read-only features refuse migrate until forked and report shared/fo
         database: { ...sharedDatabase, features: "copy" },
       }),
     );
-    const copy = JSON.parse(await lt("plan", "--instance", "copy-feature"));
-    assert.equal(copy.database, "copy");
-    await assert.rejects(
-      lt("db", "fork", "--instance", "copy-feature"),
-      /requires database.features "shared-readonly"/,
-    );
-    // Main re-planned without opting in: a shared feature must not touch it.
+    const older = JSON.parse(await lt("plan", "--instance", "older-feature"));
+    assert.equal(older.database, "shared-readonly");
+    // Main re-planned in copy mode: features get private copies, nothing to fork,
+    // even if their own manifest asks for shared access; existing copies stay.
     await lt("plan", "--instance", "main");
     await writeFile(
       path.join(temp, "lizardtail.project.json"),
       JSON.stringify(manifest),
     );
-    await lt("plan", "--instance", "late-feature");
+    const late = JSON.parse(await lt("plan", "--instance", "late-feature"));
+    assert.equal(late.database, "copy");
     await assert.rejects(
-      lt("exec", "--instance", "late-feature", "--", "true"),
-      /registered manifest does not set database.features "shared-readonly"/,
+      lt("db", "fork", "--instance", "late-feature"),
+      /requires main's database.features "shared-readonly"/,
+    );
+    assert.equal(
+      JSON.parse(await lt("status")).find((x: any) => x.instance === "feature")
+        .database,
+      "copy",
     );
     // A finished feature never provisions a private copy again.
     await writeFile(
@@ -570,9 +600,265 @@ test("shared read-only features refuse migrate until forked and report shared/fo
       lt("exec", "--instance", "feature", "--", "true"),
       /Instance was finished/,
     );
+    // Finish is terminal: a repeat returns early and leaves the journal as is.
+    const finished = await readFile(
+      path.join(featurePlan.dir, "finish.json"),
+      "utf8",
+    );
+    await lt("finish", "--pr", "1", "--instance", "feature");
+    assert.equal(
+      await readFile(path.join(featurePlan.dir, "finish.json"), "utf8"),
+      finished,
+    );
   } finally {
     if (oldState === undefined) delete process.env.LIZARDTAIL_STATE_DIR;
     else process.env.LIZARDTAIL_STATE_DIR = oldState;
     await rm(temp, { recursive: true, force: true });
   }
+});
+test("main reset resumes from a crash between any two steps without losing data, the backup or access", async () => {
+  const { runReset } = await import("../src/managed/reset.js");
+  const ORIGINAL = "{=Tc/postgres,postgres=CTc/postgres,app=c/postgres}";
+  const FENCED = "{postgres=CTc/postgres}";
+  type World = {
+    journal: any;
+    data: "original" | "empty" | "migrated" | "seeded";
+    acl: string;
+    running: boolean;
+    backups: string[];
+    calls: string[];
+  };
+  const fresh = (): World => ({
+    journal: null,
+    data: "original",
+    acl: ORIGINAL,
+    running: true,
+    backups: [],
+    calls: [],
+  });
+  // `crashAt` stops the run for good before that step (the process died).
+  const ops = (w: World, crashAt = -1, failing?: string) => {
+    let n = 0;
+    let crashed!: () => void;
+    const crash = new Promise<void>((r) => (crashed = r));
+    const step =
+      <A extends unknown[], R>(name: string, fn: (...a: A) => R) =>
+      async (...a: A): Promise<R> => {
+        if (n++ === crashAt) {
+          crashed();
+          await new Promise(() => {});
+        }
+        w.calls.push(name);
+        if (name === failing) throw Error(`${name} failed`);
+        return fn(...a);
+      };
+    return {
+      crash,
+      ops: {
+        load: step("load", () => structuredClone(w.journal)),
+        save: step("save", (j: any) => void (w.journal = structuredClone(j))),
+        clear: step("clear", () => void (w.journal = null)),
+        running: step("running", () => w.running),
+        stop: step("stop", () => void (w.running = false)),
+        start: step("start", () => void (w.running = true)),
+        startDatabase: step("startDatabase", () => {}),
+        access: step("access", () => ({ acl: w.acl, owner: "postgres" })),
+        fence: step("fence", () => void (w.acl = FENCED)),
+        backup: step("backup", () => {
+          // Only ever a backup of the original data, never of a partial reset.
+          assert.equal(w.data, "original");
+          w.backups.push(`backup-${w.backups.length}`);
+          return w.backups.at(-1);
+        }),
+        exists: step("exists", (f: string) => w.backups.includes(f)),
+        recreate: step("recreate", () => {
+          assert.equal(w.acl, FENCED);
+          w.data = "empty";
+        }),
+        migrate: step("migrate", () => void (w.data = "migrated")),
+        seed: step("seed", () => {
+          assert.equal(w.data, "migrated");
+          w.data = "seeded";
+        }),
+        mark: step("mark", () => {}),
+        unfence: step("unfence", (acl: string | null) => void (w.acl = acl!)),
+        retention: step("retention", () => {}),
+        revalidate: step("revalidate", () => {}),
+        log: () => {},
+      },
+    };
+  };
+  const clean = fresh();
+  await runReset(ops(clean).ops);
+  assert.deepEqual(
+    { ...clean, calls: undefined },
+    {
+      journal: null,
+      data: "seeded",
+      acl: ORIGINAL,
+      running: true,
+      backups: ["backup-0"],
+      calls: undefined,
+    },
+  );
+  let afterUnfence = false;
+  for (let at = 0; at < clean.calls.length; at++) {
+    const w = fresh();
+    const first = ops(w, at);
+    void runReset(first.ops);
+    await first.crash;
+    const phase = w.journal?.phase;
+    const step = clean.calls[at];
+    if (step === "clear" && phase === "unfenced") afterUnfence = true;
+    if (!w.journal && w.data === "seeded") {
+      // Crashed after the journal was removed: the reset is complete and a
+      // rerun would be a new reset; only retention/restart were left.
+      assert.equal(w.acl, ORIGINAL);
+      assert.ok(["retention", "start"].includes(step), step);
+      continue;
+    }
+    w.calls = [];
+    await runReset(ops(w).ops);
+    const where = `crash before step ${at} (${step}, phase ${phase})`;
+    assert.equal(w.journal, null, where);
+    assert.equal(w.data, "seeded", where);
+    assert.equal(w.acl, ORIGINAL, where);
+    assert.equal(w.running, true, where);
+    assert.ok(w.backups.length >= 1, where);
+    // Once the data is final, recovery never drops the database again.
+    if (phase === "seeded" || phase === "unfenced")
+      assert.ok(!w.calls.includes("recreate"), where);
+    // After the verified backup is journaled, recovery never takes another.
+    if (phase && phase !== "fencing")
+      assert.ok(!w.calls.includes("backup"), where);
+  }
+  assert.ok(afterUnfence, "crash after unfence, before journal removal");
+
+  // A failed backup (before anything destructive) restores the original state.
+  const failed = fresh();
+  await assert.rejects(
+    runReset(ops(failed, -1, "backup").ops),
+    /stopped before changing data; main's original access is restored/,
+  );
+  assert.equal(failed.journal, null);
+  assert.equal(failed.acl, ORIGINAL);
+  assert.equal(failed.running, true);
+  assert.equal(failed.data, "original");
+
+  // A failed seed keeps the fence and the pinned backup for a resume.
+  const seedFails = fresh();
+  await assert.rejects(
+    runReset(ops(seedFails, -1, "seed").ops),
+    /pre-reset backup backup-0 is kept/,
+  );
+  assert.equal(seedFails.journal.phase, "backed-up");
+  assert.equal(seedFails.journal.verified, true);
+  assert.equal(seedFails.journal.acl, ORIGINAL);
+  assert.equal(seedFails.journal.running, true);
+  assert.equal(seedFails.acl, FENCED);
+  // The pinned backup must still exist before anything is dropped again.
+  seedFails.backups = [];
+  await assert.rejects(runReset(ops(seedFails).ops), /backup-0 is missing/);
+});
+test("dump completeness requires the footer at the end, not just somewhere in the data", async () => {
+  const { assertCompleteDump, importDump } =
+    await import("../src/managed/resources.js");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "lt-dump-"));
+  const footer = "--\n-- PostgreSQL database dump complete\n--\n\n";
+  const head = "--\n-- PostgreSQL database dump\n--\n\n";
+  const restricted = (key: string) => `\\restrict ${key}\n`;
+  const write = async (name: string, text: string) => {
+    await writeFile(path.join(dir, name), text);
+    return path.join(dir, name);
+  };
+  try {
+    const body =
+      "COPY public.t (v) FROM stdin;\n" +
+      "-- PostgreSQL database dump complete\n".repeat(3) +
+      "more\n\\.\n\n";
+    await assertCompleteDump(await write("old.sql", head + body + footer));
+    const key = "AbC123";
+    await assertCompleteDump(
+      await write(
+        "new.sql",
+        head + restricted(key) + body + footer + `\\unrestrict ${key}\n\n`,
+      ),
+    );
+    // Truncated in the data, which itself contains the footer text.
+    const truncated = await write(
+      "truncated.sql",
+      head + restricted(key) + body.slice(0, -10),
+    );
+    await assert.rejects(assertCompleteDump(truncated), /Incomplete/);
+    await assert.rejects(
+      assertCompleteDump(
+        await write(
+          "footer-in-data.sql",
+          head + "COPY public.t (v) FROM stdin;\n" + footer + "x\n",
+        ),
+      ),
+      /Incomplete/,
+    );
+    // A footer without the matching unrestrict key (or a different key) is refused.
+    for (const tail of ["", "\\unrestrict other\n"])
+      await assert.rejects(
+        assertCompleteDump(
+          await write(
+            "keyless.sql",
+            head + restricted(key) + body + footer + tail,
+          ),
+        ),
+        /Incomplete/,
+      );
+    // --source-dump-file refuses the truncated import before touching Docker.
+    const main = {
+      instance: "main",
+      dir,
+      project: { database: { kind: "postgres", migrate: ["true"] } },
+    } as any;
+    await assert.rejects(importDump(main, truncated), /complete plain SQL/);
+    // A reset backup's Lizardtail trailer must be complete too.
+    const trailer =
+      "\n-- Lizardtail: restore app's database ACL from before the reset fence\nDO $$ BEGIN END $$;\n";
+    const full =
+      head + restricted(key) + body + footer + `\\unrestrict ${key}\n`;
+    await assertCompleteDump(
+      await write(
+        "trailer.sql",
+        full + trailer + "-- Lizardtail backup complete\n",
+      ),
+    );
+    await assert.rejects(
+      assertCompleteDump(
+        await write("cut-trailer.sql", full + trailer.slice(0, 40)),
+      ),
+      /Incomplete/,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+test("redaction removes shared secrets from diagnostics and streamed service output", async () => {
+  const { redactStream } = await import("../src/managed/runtime.js");
+  const { redact } = await import("../src/managed/system.js");
+  const { PassThrough } = await import("node:stream");
+  const secret = "ef".repeat(24);
+  assert.equal(
+    redact(`postgresql://u:${secret}@h/app ${secret}`, [secret]),
+    "postgresql://u:[redacted]@h/app [redacted]",
+  );
+  const from = new PassThrough();
+  const to = new PassThrough();
+  let out = "";
+  to.on("data", (b) => (out += b));
+  redactStream(from, to, [secret]);
+  const text = `url=${secret}\n€ ${"x".repeat(70000)}${secret}y\nend ${secret}`;
+  const bytes = Buffer.from(text);
+  // Chunk boundaries split the secret and multi-byte characters.
+  for (let i = 0; i < bytes.length; i += 7)
+    from.write(bytes.subarray(i, i + 7));
+  from.end();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(out, redact(text, [secret]));
+  assert.ok(!out.includes(secret));
 });

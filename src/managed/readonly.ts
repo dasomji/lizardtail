@@ -26,13 +26,57 @@ export const HBA_RULES = [
 ];
 export const HBA_BEGIN = `# BEGIN ${role} (managed by lizardtail)`;
 export const HBA_END = `# END ${role}`;
-/** Shell script (argument $1: hba_file) that replaces Lizardtail's block idempotently. */
+/**
+ * Shell script (argument $1: hba_file) that replaces Lizardtail's block
+ * atomically: the new file is written next to the live one (same owner and
+ * mode) and renamed into place; the previous version stays as `.lizardtail.prev`.
+ */
 export const HBA_SCRIPT = `set -eu
 f="$1"
+tmp="$f.lizardtail.$$"
+trap 'rm -f "$tmp"' EXIT
+cp -p "$f" "$tmp"
 { printf '%s\\n' '${HBA_BEGIN}' ${HBA_RULES.map((r) => `'${r}'`).join(" ")} '${HBA_END}'
-  sed '/^# BEGIN ${role} /,/^# END ${role}$/d' "$f"; } > "$f.lizardtail"
-cat "$f.lizardtail" > "$f"
-rm "$f.lizardtail"`;
+  sed '/^# BEGIN ${role} /,/^# END ${role}$/d' "$f"; } > "$tmp"
+cp -p "$f" "$f.lizardtail.prev"
+mv -f "$tmp" "$f"`;
+/** Put the previous hba_file back (argument $1: hba_file), again by rename. */
+export const HBA_RESTORE_SCRIPT = `set -eu
+f="$1"
+[ -f "$f.lizardtail.prev" ] || exit 0
+tmp="$f.lizardtail.$$"
+trap 'rm -f "$tmp"' EXIT
+cp -p "$f.lizardtail.prev" "$tmp"
+mv -f "$tmp" "$f"`;
+/**
+ * The server's parsed hba rules: no errors anywhere, and the first three rules
+ * (by rule order across include files on PostgreSQL 16+) are Lizardtail's, in
+ * the main hba_file itself.
+ */
+export const HBA_CHECK_SQL = `DO $$
+DECLARE got text[]; bad text;
+BEGIN
+  SELECT error INTO bad FROM pg_hba_file_rules WHERE error IS NOT NULL LIMIT 1;
+  IF bad IS NOT NULL THEN
+    RAISE EXCEPTION 'pg_hba.conf has an error (%); refusing shared access', bad;
+  END IF;
+  IF current_setting('server_version_num')::int >= 160000 THEN
+    EXECUTE $q$SELECT array_agg(CASE WHEN file_name = current_setting('hba_file')
+                                THEN format('%s %s %s %s', type, array_to_string(database, ','),
+                                            array_to_string(user_name, ','), auth_method) END
+                                ORDER BY rule_number)
+               FROM (SELECT * FROM pg_hba_file_rules ORDER BY rule_number LIMIT 3) h$q$ INTO got;
+  ELSE
+    SELECT array_agg(format('%s %s %s %s', type, array_to_string(database, ','),
+                            array_to_string(user_name, ','), auth_method) ORDER BY line_number)
+      INTO got FROM (SELECT * FROM pg_hba_file_rules ORDER BY line_number LIMIT 3) h;
+  END IF;
+  IF got IS DISTINCT FROM ARRAY['host app ${role} scram-sha-256', 'host all ${role} reject',
+                                'local all ${role} reject'] THEN
+    RAISE EXCEPTION 'pg_hba.conf does not restrict ${role} to the app database; refusing shared access';
+  END IF;
+END $$;
+`;
 
 /** Committed before setup so a failed validation leaves the reader unable to log in. */
 export const SUSPEND_SQL = `DO $$ BEGIN
@@ -45,9 +89,12 @@ ALTER ROLE ${role} NOLOGIN;
 export const TERMINATE_SQL = `SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename = '${role}';
 `;
 
-// Ordinary roles keep privileges that Lizardtail moves off PUBLIC.
-const ordinaryRoles = `SELECT quote_ident(rolname) AS r FROM pg_roles
-    WHERE rolname !~ '^pg_' AND rolname <> '${role}' AND NOT rolsuper`;
+// Ordinary roles that effectively hold a privilege keep it when Lizardtail
+// moves it off PUBLIC; roles that never had it do not gain it.
+const holders = (
+  check: string,
+) => `ARRAY(SELECT quote_ident(rolname) FROM pg_roles
+    WHERE rolname !~ '^pg_' AND rolname <> '${role}' AND NOT rolsuper AND ${check})`;
 
 /**
  * One transaction: explicit read grants, PUBLIC write paths moved to ordinary
@@ -65,7 +112,7 @@ export function setupSql(verifier: string) {
 ALTER ROLE ${role} WITH NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT PASSWORD '${verifier}';
 ALTER ROLE ${role} SET default_transaction_read_only = on;
 DO $$
-DECLARE x record; o record;
+DECLARE x record; o text; had text[];
 BEGIN
   -- No inherited privileges at all (e.g. pg_read_all_data, which reads pg_authid).
   FOR x IN SELECT g.rolname FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
@@ -73,35 +120,38 @@ BEGIN
     EXECUTE format('REVOKE %I FROM ${role}', x.rolname);
   END LOOP;
   EXECUTE format('REVOKE ALL ON DATABASE %I FROM ${role}', current_database());
-  -- Temporary objects: PUBLIC loses TEMPORARY on this database; ordinary roles keep it.
+  -- Temporary objects: PUBLIC loses TEMPORARY on this database; roles that had it keep it.
+  had := ${holders("has_database_privilege(oid, current_database(), 'TEMPORARY')")};
   EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC', current_database());
-  FOR o IN ${ordinaryRoles} LOOP
-    EXECUTE format('GRANT TEMPORARY ON DATABASE %I TO %s', current_database(), o.r);
+  FOREACH o IN ARRAY had LOOP
+    EXECUTE format('GRANT TEMPORARY ON DATABASE %I TO %s', current_database(), o);
   END LOOP;
   IF EXISTS (SELECT FROM pg_namespace WHERE nspname = 'public') THEN
     REVOKE CREATE ON SCHEMA public FROM PUBLIC;
   END IF;
   -- Large objects need no table privilege to create: move the creators off PUBLIC.
-  FOR x IN SELECT p.oid::regprocedure AS f FROM pg_proc p
+  FOR x IN SELECT p.oid, p.oid::regprocedure AS f FROM pg_proc p
            WHERE p.oid IN ('lo_create(oid)'::regprocedure, 'lo_creat(integer)'::regprocedure,
                            'lo_from_bytea(oid,bytea)'::regprocedure, 'lo_import(text)'::regprocedure,
                            'lo_import(text,oid)'::regprocedure)
              AND has_function_privilege('public', p.oid, 'EXECUTE') LOOP
+    had := ${holders("has_function_privilege(oid, x.oid, 'EXECUTE')")};
     EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', x.f);
-    FOR o IN ${ordinaryRoles} LOOP
-      EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %s', x.f, o.r);
+    FOREACH o IN ARRAY had LOOP
+      EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %s', x.f, o);
     END LOOP;
   END LOOP;
   -- SECURITY DEFINER routines run with their owner's rights: same treatment.
-  FOR x IN SELECT p.oid::regprocedure AS f, p.prokind FROM pg_proc p
+  FOR x IN SELECT p.oid, p.oid::regprocedure AS f, p.prokind FROM pg_proc p
            JOIN pg_namespace n ON n.oid = p.pronamespace
            WHERE p.prosecdef AND n.nspname <> 'pg_catalog'
              AND has_function_privilege('public', p.oid, 'EXECUTE') LOOP
+    had := ${holders("has_function_privilege(oid, x.oid, 'EXECUTE')")};
     EXECUTE format('REVOKE EXECUTE ON %s %s FROM PUBLIC',
                    CASE x.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END, x.f);
-    FOR o IN ${ordinaryRoles} LOOP
+    FOREACH o IN ARRAY had LOOP
       EXECUTE format('GRANT EXECUTE ON %s %s TO %s',
-                     CASE x.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END, x.f, o.r);
+                     CASE x.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END, x.f, o);
     END LOOP;
   END LOOP;
   -- Explicit reads of the app's own schemas only (never system catalogs beyond PUBLIC defaults).
@@ -121,7 +171,7 @@ END $$;
 ALTER DEFAULT PRIVILEGES FOR ROLE postgres GRANT SELECT ON TABLES TO ${role};
 ALTER DEFAULT PRIVILEGES FOR ROLE postgres GRANT SELECT ON SEQUENCES TO ${role};
 ${validateSql}
-ALTER ROLE ${role} LOGIN;
+${HBA_CHECK_SQL}ALTER ROLE ${role} LOGIN;
 COMMIT;
 `;
 }
@@ -158,6 +208,14 @@ BEGIN
   IF bad IS NOT NULL THEN
     RAISE EXCEPTION '${role} can write % (table or column grant, e.g. to PUBLIC); revoke it or use database.features "copy"', bad;
   END IF;
+  IF current_setting('server_version_num')::int >= 170000 THEN
+    EXECUTE $q$SELECT c.oid::regclass::text FROM pg_class c
+               WHERE c.relkind IN ('r', 'p', 'm') AND has_table_privilege($1, c.oid, 'MAINTAIN')
+               LIMIT 1$q$ INTO bad USING r;
+    IF bad IS NOT NULL THEN
+      RAISE EXCEPTION '${role} can maintain % (VACUUM, REFRESH, LOCK); revoke MAINTAIN or use database.features "copy"', bad;
+    END IF;
+  END IF;
   SELECT c.oid::regclass::text INTO bad FROM pg_class c
     WHERE c.relkind = 'S' AND (has_sequence_privilege(r, c.oid, 'UPDATE')
                             OR has_sequence_privilege(r, c.oid, 'USAGE')) LIMIT 1;
@@ -182,15 +240,7 @@ BEGIN
   IF EXISTS (SELECT FROM pg_foreign_server s WHERE has_server_privilege(r, s.oid, 'USAGE')) THEN
     RAISE EXCEPTION '${role} can use a foreign server; refusing shared access';
   END IF;
-  IF has_table_privilege(r, 'pg_catalog.pg_authid', 'SELECT') THEN
+  IF has_any_column_privilege(r, 'pg_catalog.pg_authid', 'SELECT') THEN
     RAISE EXCEPTION '${role} can read pg_authid; refusing shared access';
-  END IF;
-  IF (SELECT array_agg(format('%s %s %s %s', type, array_to_string(database, ','),
-                              array_to_string(user_name, ','), auth_method) ORDER BY line_number)
-      FROM (SELECT * FROM pg_hba_file_rules ORDER BY line_number LIMIT 3) h)
-     IS DISTINCT FROM ARRAY['host app ${role} scram-sha-256', 'host all ${role} reject',
-                            'local all ${role} reject']
-     OR EXISTS (SELECT FROM pg_hba_file_rules WHERE error IS NOT NULL) THEN
-    RAISE EXCEPTION 'pg_hba.conf does not restrict ${role} to the app database; refusing shared access';
   END IF;
 END $$;`;
