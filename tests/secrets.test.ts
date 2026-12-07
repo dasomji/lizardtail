@@ -12,6 +12,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { run } from "../src/managed/system.js";
+import { spawnSync } from "node:child_process";
 
 async function fixture() {
   const root = await mkdtemp(path.join(os.tmpdir(), "lt-phase-"));
@@ -88,6 +89,66 @@ process.stdout.write(fs.readFileSync(root + '/export.json'));
     cli,
     registered,
     cleanup: () => rm(root, { recursive: true, force: true }),
+  };
+}
+
+async function secondFetchFails(
+  f: Awaited<ReturnType<typeof fixture>>,
+  expectedEnv?: string,
+) {
+  await writeFile(path.join(f.root, "calls"), "0");
+  await writeFile(
+    path.join(f.root, "bin/phase"),
+    `#!${process.execPath}
+import fs from 'node:fs';
+const root=${JSON.stringify(f.root)};
+const count=Number(fs.readFileSync(root+'/calls','utf8'))+1;
+fs.writeFileSync(root+'/calls',String(count));
+if(count>1 || fs.existsSync(root+'/fail')){process.stderr.write('synthetic-outage');process.exit(23);}
+const expected=${JSON.stringify(expectedEnv)};
+if(expected && process.argv[process.argv.indexOf('--env')+1]!==expected)process.exit(29);
+process.stdout.write(fs.readFileSync(root+'/export.json'));
+`,
+    { mode: 0o700 },
+  );
+}
+
+// External process boundaries only: no user units or containers are started.
+async function fakeSupervisor(f: Awaited<ReturnType<typeof fixture>>) {
+  const active = path.join(f.root, "active");
+  await mkdir(active);
+  await writeFile(
+    path.join(f.root, "bin/systemctl"),
+    `#!${process.execPath}
+import fs from 'node:fs';
+const [user,command,unit]=process.argv.slice(2), root=${JSON.stringify(f.root)};
+if(command==='is-active'){if(!fs.existsSync(root+'/active/'+unit))process.exit(3);process.stdout.write('active');}
+if(command==='stop'){fs.appendFileSync(root+'/stops',unit+'\\n');fs.rmSync(root+'/active/'+unit,{force:true});}
+`,
+    { mode: 0o700 },
+  );
+  await writeFile(
+    path.join(f.root, "bin/systemd-run"),
+    `#!${process.execPath}
+import fs from 'node:fs';
+const p=JSON.parse(fs.readFileSync(process.argv.at(-1),'utf8'));
+fs.writeFileSync(p.dir+'/runtime.json',JSON.stringify({status:'ready',generation:'fixture',pid:0,endpoints:{}}));
+fs.writeFileSync(${JSON.stringify(active)}+'/'+p.unit,'');
+`,
+    { mode: 0o700 },
+  );
+  for (const name of ["ss", "caddy"])
+    await writeFile(
+      path.join(f.root, "bin", name),
+      `#!${process.execPath}\nprocess.stdout.write('fixture-ready');`,
+      { mode: 0o700 },
+    );
+  return async (p: import("../src/managed/system.js").Plan) => {
+    await writeFile(path.join(active, p.unit), "");
+    await writeFile(
+      path.join(p.dir, "runtime.json"),
+      JSON.stringify({ status: "ready", endpoints: {} }),
+    );
   };
 }
 
@@ -618,18 +679,7 @@ test("plan up refresh and exec fetch once per invocation even when a second fetc
       `#!/bin/sh\nif [ "$2" = "is-active" ]; then printf active; fi\nif [ "$2" = "stop" ]; then touch '${f.root}/stopped'; fi\n`,
       { mode: 0o700 },
     );
-    await writeFile(
-      path.join(f.root, "bin/phase"),
-      `#!${process.execPath}
-import fs from 'node:fs';
-const root=${JSON.stringify(f.root)};
-const count=Number(fs.readFileSync(root+'/calls','utf8'))+1;
-fs.writeFileSync(root+'/calls',String(count));
-if(count>1){process.stderr.write('synthetic-outage');process.exit(23);}
-process.stdout.write(fs.readFileSync(root+'/export.json'));
-`,
-      { mode: 0o700 },
-    );
+    await secondFetchFails(f);
     for (const command of ["plan", "up", "refresh", "exec"]) {
       await writeFile(path.join(f.root, "calls"), "0");
       await f.cli(
@@ -650,6 +700,245 @@ process.stdout.write(fs.readFileSync(root+'/export.json'));
       );
     }
     await stat(path.join(f.root, "stopped"));
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("fork fetches once before stopping, then restarts with that snapshot despite a second-call outage", async () => {
+  const f = await fixture();
+  try {
+    await f.cli("plan");
+    const p = await f.registered();
+    p.project.database = {
+      kind: "postgres",
+      image: "fixture",
+      features: "shared-readonly",
+      migrate: ["true"],
+    };
+    p.ports.db = 26142;
+    const main = {
+      ...p,
+      id: "0000000000000001",
+      instance: "main",
+      dir: path.join(f.root, "main-state"),
+      unit: "lizardtail-0000000000000001.service",
+    };
+    await mkdir(main.dir);
+    await writeFile(path.join(main.dir, "database.ready"), "{}");
+    await writeFile(
+      path.join(f.root, "s/registry.json"),
+      JSON.stringify({ instances: { [main.id]: main, [p.id]: p } }),
+    );
+    const ready = await fakeSupervisor(f);
+    await ready(p);
+    const dump =
+      "-- PostgreSQL database dump\n--\n-- PostgreSQL database dump complete\n--\n";
+    await writeFile(
+      path.join(f.root, "bin/docker"),
+      `#!${process.execPath}
+const args=process.argv.slice(4), command=args[0];
+if(command==='info')process.stdout.write('["rootless"]');
+else if(command==='container' && args[1]==='inspect'){
+ const name=args[2],id=/^lizardtail-([a-f0-9]{16})-db$/.exec(name)?.[1];
+ if(!id)process.exit(17);
+ process.stdout.write(JSON.stringify([{Config:{Image:'fixture',Labels:{'dev.lizardtail.instance':id}},State:{Running:true},Mounts:[{Name:name,Destination:'/var/lib/postgresql/data'}]}]));
+}else if(command==='exec' && args.includes('pg_dump'))process.stdout.write(${JSON.stringify(dump)});
+else if(command!=='exec' && command!=='stop')process.exit(17);
+process.stdin.resume();
+`,
+      { mode: 0o700 },
+    );
+    await secondFetchFails(f);
+    await writeFile(path.join(f.root, "fail"), "");
+    await assert.rejects(
+      f.cli("db", "fork"),
+      /Phase secrets export failed \(23\)/,
+    );
+    await assert.rejects(stat(path.join(f.root, "stops")), { code: "ENOENT" });
+    await assert.rejects(stat(path.join(p.dir, "database.ready")), {
+      code: "ENOENT",
+    });
+    await rm(path.join(f.root, "fail"));
+    await writeFile(path.join(f.root, "calls"), "0");
+    const result = JSON.parse(await f.cli("db", "fork"));
+    assert.equal(result.database, "forked");
+    assert.equal(await readFile(path.join(f.root, "calls"), "utf8"), "1");
+    await stat(path.join(f.root, "active", p.unit));
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("finish fetches once after fast-forwarding the manifest and reuses it through restart", async () => {
+  const f = await fixture();
+  try {
+    await fakeSupervisor(f);
+    const main = path.join(f.root, "main"),
+      feature = path.join(f.root, "feature"),
+      integrate = path.join(f.root, "integrate"),
+      remote = path.join(f.root, "remote.git");
+    await mkdir(main);
+    const git = (cwd: string, ...args: string[]) =>
+      run("git", args, { cwd, env: f.env });
+    const at = (cwd: string, instance: string, ...args: string[]) =>
+      run(
+        process.execPath,
+        [
+          path.resolve("dist/index.js"),
+          ...args,
+          "--project-dir",
+          cwd,
+          "--instance",
+          instance,
+        ],
+        { env: f.env },
+      );
+    await writeFile(
+      path.join(main, "lizardtail.project.json"),
+      JSON.stringify(f.manifest),
+    );
+    await git(main, "init", "-b", "main");
+    await git(main, "config", "user.name", "Lizardtail test");
+    await git(main, "config", "user.email", "lizardtail-test@example.invalid");
+    await git(main, "add", ".");
+    await git(main, "commit", "-m", "fixture");
+    await git(f.root, "clone", "--bare", main, remote);
+    await git(main, "remote", "add", "origin", remote);
+    await git(main, "worktree", "add", "-b", "feature", feature);
+    await writeFile(
+      path.join(feature, "lizardtail.project.json"),
+      JSON.stringify({
+        ...f.manifest,
+        secrets: { ...f.manifest.secrets, env: "Staging" },
+      }),
+    );
+    await git(feature, "add", ".");
+    await git(feature, "commit", "-m", "new Phase environment");
+    const head = (await git(feature, "rev-parse", "HEAD")).trim();
+    await git(main, "worktree", "add", "-b", "integrate", integrate);
+    await git(integrate, "merge", "--no-ff", "feature", "-m", "merged");
+    const merge = (await git(integrate, "rev-parse", "HEAD")).trim();
+    await git(integrate, "push", "origin", "HEAD:main");
+    await writeFile(
+      path.join(f.root, "bin/gh"),
+      `#!${process.execPath}\nconsole.log(JSON.stringify(process.argv[2]==='repo'?{defaultBranchRef:{name:'main'}}:{state:'MERGED',headRefOid:${JSON.stringify(head)},baseRefName:'main',mergeCommit:{oid:${JSON.stringify(merge)}},url:'https://example.invalid/pull/1'}));`,
+      { mode: 0o700 },
+    );
+    await at(main, "main", "up");
+    await at(feature, "feature", "up");
+    await secondFetchFails(f, "Staging");
+    await at(feature, "feature", "finish", "--pr", "1");
+    assert.equal(await readFile(path.join(f.root, "calls"), "utf8"), "1");
+    assert.equal((await git(main, "rev-parse", "HEAD")).trim(), merge);
+    const instances = Object.values(
+      JSON.parse(await readFile(path.join(f.root, "s/registry.json"), "utf8"))
+        .instances,
+    ) as import("../src/managed/system.js").Plan[];
+    const mainPlan = instances.find((p) => p.instance === "main")!,
+      featurePlan = instances.find((p) => p.instance === "feature")!;
+    assert.equal(mainPlan.project.secrets?.env, "Staging");
+    await stat(path.join(f.root, "active", mainPlan.unit));
+    assert.equal(
+      JSON.parse(
+        await readFile(path.join(featurePlan.dir, "finish.json"), "utf8"),
+      ).stage,
+      "cleaned",
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("doctor reports unreadable own Phase state and plan repairs it with a lost-history warning", async () => {
+  const f = await fixture();
+  try {
+    await f.cli("plan");
+    const p = await f.registered();
+    for (const name of ["systemctl", "ss", "caddy"])
+      await writeFile(
+        path.join(f.root, "bin", name),
+        `#!${process.execPath}\nprocess.stdout.write('fixture-ready');`,
+        { mode: 0o700 },
+      );
+    for (const corrupt of [
+      "not-json-synthetic-sensitive",
+      '{"env":null,"redactions":[123]}',
+    ]) {
+      await writeFile(path.join(p.dir, "phase.json"), corrupt);
+      const diagnose = spawnSync(
+        process.execPath,
+        [path.resolve("dist/index.js"), "doctor", "--instance", "fixture"],
+        { cwd: f.root, env: f.env, encoding: "utf8", timeout: 10000 },
+      );
+      assert.equal(diagnose.status, 1);
+      const checks = JSON.parse(diagnose.stdout);
+      assert.equal(checks.phase.ok, false);
+      assert.match(checks.phase.detail, /Cannot read private Phase state/);
+      assert.ok(!diagnose.stdout.includes("not-json-synthetic-sensitive"));
+      const repair = spawnSync(
+        process.execPath,
+        [path.resolve("dist/index.js"), "plan", "--instance", "fixture"],
+        { cwd: f.root, env: f.env, encoding: "utf8", timeout: 10000 },
+      );
+      assert.equal(repair.status, 0, repair.stderr);
+      JSON.parse(repair.stdout);
+      assert.match(repair.stderr, /earlier values.*redact/);
+      assert.ok(!repair.stderr.includes("not-json-synthetic-sensitive"));
+      assert.equal(
+        JSON.parse(await readFile(path.join(p.dir, "phase.json"), "utf8")).env
+          .API_KEY,
+        "synthetic-phase-value",
+      );
+      assert.equal(
+        (await stat(path.join(p.dir, "phase.json"))).mode & 0o777,
+        0o600,
+      );
+      const healthy = JSON.parse(await f.cli("doctor"));
+      assert.equal(healthy.phase.ok, true);
+    }
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("direct up scopes Phase redaction without managed and does not leak it into the caller", async () => {
+  const f = await fixture();
+  try {
+    await f.cli("plan");
+    const p = await f.registered();
+    await writeFile(
+      path.join(f.root, "bin/systemctl"),
+      `#!/bin/sh\n[ "$2" != "is-active" ]\n`,
+      { mode: 0o700 },
+    );
+    await writeFile(
+      path.join(f.root, "bin/ss"),
+      `#!${process.execPath}\nprocess.exit(0)`,
+      { mode: 0o700 },
+    );
+    await writeFile(
+      path.join(f.root, "bin/caddy"),
+      `#!${process.execPath}\nprocess.stderr.write('synthetic-phase-value');process.exit(33)`,
+      { mode: 0o700 },
+    );
+    const result = await run(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import {up} from ${JSON.stringify(new URL("../dist/managed/cli.js", import.meta.url).href)};import {redact} from ${JSON.stringify(new URL("../dist/managed/system.js", import.meta.url).href)};let error;try{await up(${JSON.stringify(p)})}catch(e){error=e.message}process.stdout.write(JSON.stringify({error,after:redact('synthetic-phase-value')}));`,
+      ],
+      { env: f.env },
+    );
+    const { error, after } = JSON.parse(result);
+    assert.match(error, /redacted/);
+    assert.ok(!error.includes("synthetic-phase-value"));
+    assert.equal(
+      after,
+      "synthetic-phase-value",
+      "the direct up scope must not contaminate the caller",
+    );
   } finally {
     await f.cleanup();
   }

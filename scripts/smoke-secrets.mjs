@@ -304,6 +304,16 @@ http.createServer((q,r)=>r.end(inherited?'inherited':'piped')).listen(Number(pro
     rows.find((row) => row.root === root).runtime.error,
     /Cannot read private Phase state/,
   );
+  const diagnosed = await lt("doctor").catch((error) => {
+    assert.equal(error.code, 1);
+    return { stdout: error.stdout };
+  });
+  assert.equal(JSON.parse(diagnosed.stdout).phase.ok, false);
+  await rm(path.join(root, "fail"));
+  const repaired = await lt("plan");
+  JSON.parse(repaired.stdout);
+  assert.match(repaired.stderr, /earlier values.*redact/);
+  assert.equal(JSON.parse((await lt("doctor")).stdout).phase.ok, true);
   for (const filename of [
     "s/registry.json",
     ...(await readdir(p.dir))

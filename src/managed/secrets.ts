@@ -13,7 +13,18 @@ const file = (p: Plan) => path.join(p.dir, "phase.json");
 
 async function state(p: Plan): Promise<PhaseState> {
   try {
-    return JSON.parse(await readFile(file(p), "utf8"));
+    const saved: PhaseState = JSON.parse(await readFile(file(p), "utf8"));
+    if (
+      !saved ||
+      !saved.env ||
+      typeof saved.env !== "object" ||
+      Array.isArray(saved.env) ||
+      Object.values(saved.env).some((value) => typeof value !== "string") ||
+      !Array.isArray(saved.redactions) ||
+      saved.redactions.some((value) => typeof value !== "string")
+    )
+      throw Error();
+    return saved;
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT")
       return { env: {}, redactions: [] };
@@ -85,7 +96,12 @@ export async function resolveSecrets(p: Plan) {
       "Phase export must contain a nonempty JSON object of environment strings with no masked values; no cached values used",
     );
   }
-  const old = await state(p);
+  const old = await state(p).catch(() => {
+    console.error(
+      "Warning: Replacing unreadable Phase state; earlier values are no longer available for redaction.",
+    );
+    return { env: {}, redactions: [] };
+  });
   const redactions = [
     ...new Set([...old.redactions, ...Object.values(env)]),
   ].filter(Boolean);

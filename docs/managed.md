@@ -41,7 +41,11 @@ Values/lines under eight characters, whitespace, numeric values and common confi
 tokens such as `true` and `development` are excluded; see the manifest reference.
 Generated JSON stays intact; only free-text diagnostic fields are redacted.
 Standalone `db migrate` and individual actions use the last snapshot. `finish`
-re-plans main after fast-forwarding before running its update actions.
+re-plans main once after fast-forwarding and reuses those values through restart.
+`db fork` resolves before stopping the feature and reuses the snapshot on restart.
+If a private snapshot becomes unreadable, `doctor` reports a failed check; `plan`
+can repair it after a successful export, with a warning that old-value redaction
+history is lost.
 Explicit successful `exec`
 stdout remains the caller's output.
 

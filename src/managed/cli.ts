@@ -261,8 +261,10 @@ export async function down(p: Plan) {
 /** The database mode a running instance was started with. */
 const MODE_FILE = "database-mode.json";
 export async function up(p: Plan) {
-  await resolveSecrets(p);
-  return startPrepared(p);
+  return withSecrets([], async () => {
+    await resolveSecrets(p);
+    return startPrepared(p);
+  });
 }
 /** Start using the snapshot already fetched by this invocation. */
 async function startPrepared(p: Plan) {
@@ -459,7 +461,7 @@ async function finish(p: Plan, pr: string) {
   if (sharedReadonly(updated)) await suspendReadonly(updated);
   await backupDatabase(updated);
   for (const c of updated.project.update ?? []) await action(updated, c);
-  await up(updated);
+  await startPrepared(updated);
   await atomic(journal, { stage: "main-ready", pr: meta.url, head, target });
   if (
     (await run("git", ["rev-parse", "HEAD"], { cwd: p.root })).trim() !==
@@ -494,12 +496,13 @@ export async function fork(p: Plan) {
     return;
   }
   const running = await alive(p.unit);
+  await resolveSecrets(p);
   if (running) await down(p);
   await startDatabase(p, { fork: true });
   console.error(
     `${p.instance}: forked main's database; DATABASE_URL now points to the private copy`,
   );
-  if (running) await up(p);
+  if (running) await startPrepared(p);
 }
 const resetPending = RESET_PENDING;
 /** Re-enable shared readers after main changed; a failed check keeps them disabled. */
@@ -738,12 +741,19 @@ async function managedCommand(argv: string[]): Promise<boolean> {
   }
   if (args[0] === "doctor") {
     const p = await current(cwd, instance).catch(() => undefined);
-    if (p)
-      rememberSecrets([
-        ...(await phaseSecrets(p)),
-        ...(await sharedSecrets(p)),
-      ]);
+    let phaseCheck: { ok: boolean; detail: string } | undefined;
+    if (p) {
+      rememberSecrets(await sharedSecrets(p));
+      try {
+        rememberSecrets(await phaseSecrets(p));
+        if (p.project.secrets)
+          phaseCheck = { ok: true, detail: "Private Phase state readable" };
+      } catch (e) {
+        phaseCheck = { ok: false, detail: String(e) };
+      }
+    }
     const d = await doctor(p);
+    if (phaseCheck) d.phase = phaseCheck;
     for (const check of Object.values(d)) check.detail = redact(check.detail);
     console.log(JSON.stringify(d, null, 2));
     if (Object.values(d).some((x) => !x.ok)) process.exitCode = 1;

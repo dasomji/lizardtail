@@ -94,8 +94,17 @@ rotation. Removing the setting stops injection and retains redaction history.
 Standalone `db migrate` and individual migration/update actions read the last
 snapshot without fetching. `refresh` actions use that invocation's fresh export;
 `finish` re-plans main after fast-forwarding, so its updates use freshly resolved
-main values (and its later `up` resolves again). The no-stale-fallback promise
-applies to the four explicit fetch commands above, rather than every action.
+main values through restart with no second export. Its fetch stays after the
+fast-forward to respect the merged manifest. An unforked `db fork` exports once
+before stopping or provisioning and reuses the result for restart. The
+no-stale-fallback promise applies to explicit fetch paths, rather than every
+individual action.
+
+If its own private snapshot is unreadable, `doctor` reports a failed Phase check
+in its JSON output. A successful `plan` export replaces that snapshot atomically
+and warns that earlier values are no longer available for redaction; the lost
+history cannot be reconstructed. Direct API callers of `up()` receive the same
+scoped redaction as managed CLI callers.
 
 Routes are longest-prefix first; `/` is the catch-all. Prefix stripping is only
 valid for `/prefix/*`; object storage must keep its URI unchanged. Endpoint

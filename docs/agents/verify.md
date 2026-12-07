@@ -140,7 +140,9 @@ The runner builds this checkout's `dist` and invokes, in order:
    redaction and streaming across chunks/newlines. The same test file asserts
    parseable structured JSON, filtering of trivial values, per-instance status
    and command isolation, unrelated corrupt-state tolerance and one export per
-   fetch command. The secrets journey also asserts non-opted-in stdout inheritance
+   fetch command, plus fork/finish with a second-export outage, repair warnings,
+   doctor failure JSON and scoped errors for direct `up()` callers. The secrets
+   journey also asserts non-opted-in stdout inheritance
    via `/proc` descriptor identity and unredacted neighbor logs.
 
 Fixtures use temporary state/host config outside the checkout, exposure `none`

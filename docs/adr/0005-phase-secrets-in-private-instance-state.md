@@ -36,8 +36,11 @@ The snapshot also serves existing supervisors, diagnostic redaction, and
 commands without their own fetch: standalone `db migrate` and individual
 migration/update actions use the last snapshot. Actions in `refresh` use that
 invocation's fresh export. `finish` calls `plan` for main after fast-forwarding
-its checkout, so its update actions use that newly resolved main snapshot;
-its later `up` resolves main again. These paths' freshness behavior is unchanged.
+its checkout, so its update actions and restart use that single newly resolved
+main snapshot. This fetch remains after the fast-forward because the merged
+manifest may change Phase selection; a failure there leaves main stopped until
+retried. An unforked `db fork` fetches once before stopping or provisioning, then
+reuses that snapshot if it restarts the feature.
 Successful `plan` or idempotent `up` does not replace a
 running process's environment; use `refresh` to restart it with new values.
 
@@ -64,7 +67,15 @@ The same file retains previous values for redaction across rotations and retaine
 journals. Commands and workers load only the selected instance's values;
 `status` scopes each row independently. An unreadable snapshot is reported on
 its own status row and fails its own commands, while unrelated commands keep
-working. A project that never opted in keeps inherited service stdout/stderr.
+working. `doctor` returns an unreadable snapshot as a failed Phase check rather
+than aborting its JSON report. After a successful export, `plan` can atomically
+replace an unreadable snapshot; it warns that earlier values are no longer
+available for redaction. Fresh values remain protected, but unreadable rotation
+history cannot be recovered. The exported `up()` API establishes its own async
+redaction scope, including when called without the managed CLI; its values do
+not escape into the caller's scope.
+
+A project that never opted in keeps inherited service stdout/stderr.
 For opted-in services, output is redacted before journald captures it.
 
 Generated JSON metadata and keys are preserved. Redaction applies to free-text
