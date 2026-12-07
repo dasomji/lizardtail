@@ -11,6 +11,7 @@ import {
 import path from "node:path";
 import os from "node:os";
 import net from "node:net";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { defaults, type Host, type Project } from "./config.js";
 export const stateHome = () =>
   process.env.LIZARDTAIL_STATE_DIR ??
@@ -173,15 +174,54 @@ export async function run(
   }
 }
 const known = new Set<string>();
-/** Secrets this process must never print (shared read-only passwords). */
+const scoped = new AsyncLocalStorage<Set<string>>();
+/** Async command/row boundaries prevent one instance's values reaching another. */
+export function withSecrets<T>(secrets: string[], fn: () => T): T {
+  return scoped.run(new Set([...(scoped.getStore() ?? []), ...secrets]), fn);
+}
+/** Phase values never enter the legacy process-wide read-only-password set. */
+export function rememberScopedSecrets(secrets: string[]) {
+  for (const s of secrets) scoped.getStore()?.add(s);
+}
+/** Values and escaped/line forms that may appear in diagnostics or JSON. */
+export function secretForms(secrets: string[]) {
+  const trivial = (s: string) =>
+    /^(?:\s*|[+-]?(?:\d+(?:\.\d*)?|\.\d+)|true|false|null|undefined|none|yes|no|on|off|development|production|staging|test|localhost)$/i.test(
+      s.trim(),
+    );
+  const eligible = (s: string) =>
+    s.trim().length >= 8 && !s.split(/\r?\n/).every(trivial);
+  return [
+    ...new Set(
+      secrets.flatMap((s) =>
+        [s, ...s.split(/\r?\n/)]
+          .filter(eligible)
+          .flatMap((s) => [s, JSON.stringify(s).slice(1, -1)]),
+      ),
+    ),
+  ]
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+}
+/** Secrets this process must never print. */
 export function rememberSecrets(secrets: string[]) {
-  for (const s of secrets) if (s) known.add(s);
+  for (const s of secretForms(secrets)) (scoped.getStore() ?? known).add(s);
 }
 /** Replace every occurrence of each secret (diagnostics, logs, status). */
 export function redact(text: string, secrets: string[] = []) {
-  for (const secret of [...secrets, ...known])
-    if (secret.length >= 8) text = text.split(secret).join("[redacted]");
-  return text;
+  const forms = secretForms([
+    ...secrets,
+    ...known,
+    ...(scoped.getStore() ?? []),
+  ]);
+  if (!forms.length) return text;
+  return text.replace(
+    new RegExp(
+      forms.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"),
+      "g",
+    ),
+    "[redacted]",
+  );
 }
 export async function free(port: number): Promise<boolean> {
   const probe = (address: string): Promise<boolean> =>

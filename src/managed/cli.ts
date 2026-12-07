@@ -20,6 +20,7 @@ import {
   json,
   redact,
   rememberSecrets,
+  withSecrets,
   withLock,
   type Plan,
 } from "./system.js";
@@ -65,6 +66,7 @@ import {
   type DatabaseShape,
 } from "./resources.js";
 import { runReset, restorePrevious, type ResetOps } from "./reset.js";
+import { resolveSecrets, phaseSecrets } from "./secrets.js";
 const entry = fileURLToPath(new URL("../index.js", import.meta.url));
 export function portsFromServe(status: any): number[] {
   const ports = new Set<number>();
@@ -180,9 +182,11 @@ export async function plan(cwd: string, instance?: string): Promise<Plan> {
       JSON.stringify(prev.host) !== JSON.stringify(h)
     )
       throw Error("Running configuration changed; down before applying it");
+    await resolveSecrets(prev);
     return prev;
   }
   await mkdir(p.dir, { recursive: true, mode: 0o700 });
+  await resolveSecrets(p);
   r.instances[p.id] = p;
   await save(r);
   return p;
@@ -257,6 +261,13 @@ export async function down(p: Plan) {
 /** The database mode a running instance was started with. */
 const MODE_FILE = "database-mode.json";
 export async function up(p: Plan) {
+  return withSecrets([], async () => {
+    await resolveSecrets(p);
+    return startPrepared(p);
+  });
+}
+/** Start using the snapshot already fetched by this invocation. */
+async function startPrepared(p: Plan) {
   const finished = await json<{ stage?: string }>(
     path.join(p.dir, "finish.json"),
     {},
@@ -450,7 +461,7 @@ async function finish(p: Plan, pr: string) {
   if (sharedReadonly(updated)) await suspendReadonly(updated);
   await backupDatabase(updated);
   for (const c of updated.project.update ?? []) await action(updated, c);
-  await up(updated);
+  await startPrepared(updated);
   await atomic(journal, { stage: "main-ready", pr: meta.url, head, target });
   if (
     (await run("git", ["rev-parse", "HEAD"], { cwd: p.root })).trim() !==
@@ -485,12 +496,13 @@ export async function fork(p: Plan) {
     return;
   }
   const running = await alive(p.unit);
+  await resolveSecrets(p);
   if (running) await down(p);
   await startDatabase(p, { fork: true });
   console.error(
     `${p.instance}: forked main's database; DATABASE_URL now points to the private copy`,
   );
-  if (running) await up(p);
+  if (running) await startPrepared(p);
 }
 const resetPending = RESET_PENDING;
 /** Re-enable shared readers after main changed; a failed check keeps them disabled. */
@@ -501,7 +513,7 @@ async function revalidate(main: Plan) {
     console.error(
       redact(
         `Shared read-only access stays disabled: ${String(e)}`,
-        await sharedSecrets(),
+        await sharedSecrets(main),
       ),
     );
   }
@@ -598,19 +610,20 @@ export async function reset(p: Plan, restore = false) {
  * caller's and is passed through unchanged).
  */
 export async function managed(argv: string[]): Promise<boolean> {
-  try {
-    rememberSecrets(await sharedSecrets().catch(() => []));
-    return await managedCommand(argv);
-  } catch (e) {
-    const secrets = await sharedSecrets().catch(() => []);
-    if (e instanceof Error) {
-      e.message = redact(e.message, secrets);
-      if (e.stack) e.stack = redact(e.stack, secrets);
-      throw e;
+  return withSecrets([], async () => {
+    try {
+      return await managedCommand(argv);
+    } catch (e) {
+      if (e instanceof Error) {
+        e.message = redact(e.message);
+        if (e.stack) e.stack = redact(e.stack);
+        throw e;
+      }
+      throw Error(redact(String(e)));
     }
-    throw Error(redact(String(e), secrets));
-  }
+  });
 }
+
 async function managedCommand(argv: string[]): Promise<boolean> {
   if (argv[0] === "_managed-worker") {
     await worker(argv[1]);
@@ -694,34 +707,67 @@ async function managedCommand(argv: string[]): Promise<boolean> {
   }
   if (args[0] === "status") {
     const rows = await Promise.all(
-      Object.values((await registry()).instances).map(async (p) => ({
-        project: p.project.project,
-        instance: p.instance,
-        root: p.root,
-        unit: p.unit,
-        urls: p.origins,
-        database: await databaseState(p),
-        active: await alive(p.unit),
-        runtime: await json(path.join(p.dir, "runtime.json"), null),
-      })),
+      Object.values((await registry()).instances).map((p) =>
+        withSecrets([], async () => {
+          let runtime;
+          try {
+            rememberSecrets([
+              ...(await phaseSecrets(p)),
+              ...(await sharedSecrets(p)),
+            ]);
+            const rt = await json<Runtime | null>(
+              path.join(p.dir, "runtime.json"),
+              null,
+            );
+            runtime = rt?.error ? { ...rt, error: redact(rt.error) } : rt;
+          } catch (e) {
+            runtime = { status: "unknown", error: redact(String(e)) };
+          }
+          return {
+            project: p.project.project,
+            instance: p.instance,
+            root: p.root,
+            unit: p.unit,
+            urls: p.origins,
+            database: await databaseState(p),
+            active: await alive(p.unit),
+            runtime,
+          };
+        }),
+      ),
     );
-    console.log(redact(JSON.stringify(rows, null, 2), await sharedSecrets()));
+    console.log(JSON.stringify(rows, null, 2));
     return true;
   }
   if (args[0] === "doctor") {
     const p = await current(cwd, instance).catch(() => undefined);
+    let phaseCheck: { ok: boolean; detail: string } | undefined;
+    if (p) {
+      rememberSecrets(await sharedSecrets(p));
+      try {
+        rememberSecrets(await phaseSecrets(p));
+        if (p.project.secrets)
+          phaseCheck = { ok: true, detail: "Private Phase state readable" };
+      } catch (e) {
+        phaseCheck = { ok: false, detail: String(e) };
+      }
+    }
     const d = await doctor(p);
-    console.log(redact(JSON.stringify(d, null, 2), await sharedSecrets()));
+    if (phaseCheck) d.phase = phaseCheck;
+    for (const check of Object.values(d)) check.detail = redact(check.detail);
+    console.log(JSON.stringify(d, null, 2));
     if (Object.values(d).some((x) => !x.ok)) process.exitCode = 1;
     return true;
   }
   const p = ["plan", "up"].includes(args[0])
     ? await plan(cwd, instance)
     : await current(cwd, instance);
-  if (args[0] === "up") await up(p);
+  rememberSecrets([...(await phaseSecrets(p)), ...(await sharedSecrets(p))]);
+  if (args[0] === "up") await startPrepared(p);
   else if (args[0] === "down") await down(p);
   else if (args[0] === "refresh") {
     if (await exists(path.join(p.dir, RESET_FILE))) throw Error(resetPending);
+    await resolveSecrets(p);
     await down(p);
     await startDatabase(p);
     await startStorage(p);
@@ -729,7 +775,7 @@ async function managedCommand(argv: string[]): Promise<boolean> {
     // update commands; up() migrates, re-validates and re-enables them.
     if (p.instance === "main" && sharedReadonly(p)) await suspendReadonly(p);
     for (const c of p.project.update ?? []) await action(p, c);
-    await up(p);
+    await startPrepared(p);
   } else if (args[0] === "logs") {
     console.log(
       redact(
@@ -741,7 +787,7 @@ async function managedCommand(argv: string[]): Promise<boolean> {
           "100",
           "--no-pager",
         ]),
-        await sharedSecrets(),
+        await sharedSecrets(p),
       ),
     );
     return true;
@@ -750,6 +796,7 @@ async function managedCommand(argv: string[]): Promise<boolean> {
     await finish(p, pr);
   } else if (args[0] === "exec") {
     if (!executable.length) throw Error("Use exec -- COMMAND ARG...");
+    await resolveSecrets(p);
     await assertNotFinished(p);
     if (await exists(path.join(p.dir, RESET_FILE))) throw Error(resetPending);
     if (

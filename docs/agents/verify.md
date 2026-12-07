@@ -5,13 +5,13 @@ or application database of its own. L2/CI builds it, tests its public commands a
 refuses an invalid manifest. Real fixture database migration and supervised boot
 belong to L3 on Coolify, never GitHub CI.
 
-| Rung              | Invocation                                                                                                                                                                                                                     | Coverage and budget                                                                                                                     |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
-| L0 · edit         | `npm run typecheck`; `npm run build && npx tsx --test tests/index.test.ts` (wrapper), `tests/managed.test.ts` (managed), or `tests/checks.test.ts`, `tests/verify-command.test.ts` and `tests/smoke-cleanup.test.ts` (tooling) | Focus the touched seam; build before tests that use `dist`.                                                                             |
-| L1 · commit       | `npm run hooks:install` once; then normal `git commit`. Explicit rerun: `.githooks/pre-commit` or `npm run check:fast`                                                                                                         | Staged format, typecheck, build, related tests. Aim below 60 s. Duration is printed per run.                                            |
-| L2 · review entry | `npm run check:full`                                                                                                                                                                                                           | Build, tracked-file Prettier check, every test, CLI `--help` success and invalid-manifest refusal. Budget 90 s on Coolify.              |
-| L3 · functional   | `npm run verify:app`                                                                                                                                                                                                           | Build this checkout and all five disposable host journeys below. Allow 15 minutes per journey; prerequisite probes time out after 30 s. |
-| L5 · CI           | GitHub Actions job `test`, running `npm ci` then `npm run check:full`                                                                                                                                                          | Ubuntu/Node 22, same L2 command. Never invokes L3. Observe the actual PR check; local results do not imply CI passed.                   |
+| Rung              | Invocation                                                                                                                                                                                                                     | Coverage and budget                                                                                                                    |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
+| L0 · edit         | `npm run typecheck`; `npm run build && npx tsx --test tests/index.test.ts` (wrapper), `tests/managed.test.ts` (managed), or `tests/checks.test.ts`, `tests/verify-command.test.ts` and `tests/smoke-cleanup.test.ts` (tooling) | Focus the touched seam; build before tests that use `dist`.                                                                            |
+| L1 · commit       | `npm run hooks:install` once; then normal `git commit`. Explicit rerun: `.githooks/pre-commit` or `npm run check:fast`                                                                                                         | Staged format, typecheck, build, related tests. Aim below 60 s. Duration is printed per run.                                           |
+| L2 · review entry | `npm run check:full`                                                                                                                                                                                                           | Build, tracked-file Prettier check, every test, CLI `--help` success and invalid-manifest refusal. Budget 90 s on Coolify.             |
+| L3 · functional   | `npm run verify:app`                                                                                                                                                                                                           | Build this checkout and all six disposable host journeys below. Allow 15 minutes per journey; prerequisite probes time out after 30 s. |
+| L5 · CI           | GitHub Actions job `test`, running `npm ci` then `npm run check:full`                                                                                                                                                          | Ubuntu/Node 22, same L2 command. Never invokes L3. Observe the actual PR check; local results do not imply CI passed.                  |
 
 `npm run lint` checks tracked supported first-party files with Prettier. Generated
 lockfile, `dist`, dependencies, coverage, vendor and local evidence are excluded;
@@ -129,6 +129,21 @@ The runner builds this checkout's `dist` and invokes, in order:
    `up` refuses the stale URL and a running forked feature's `up` succeeds. Retention keeps one
    ledger-tracked previous database and leaves an untracked `app_prev_1`. Unforked and forked features finish, a repeated
    finish leaves its journal unchanged and a finished feature cannot fork.
+
+6. `node scripts/smoke-secrets.mjs`: a fake `phase` executable and disposable
+   SQLite/systemd project prove service, migration, update and `exec` injection,
+   managed precedence, fresh rotations, private file permissions, no Phase values
+   in units, raw journals or plan/status/doctor/logs, and fail-closed fetches
+   before a refresh stops the existing service. Assertions live in that script;
+   `tests/secrets.test.ts` additionally covers config validation, app-ID/path/auth
+   selection, invalid/masked exports, shared read-only precedence, old-value
+   redaction and streaming across chunks/newlines. The same test file asserts
+   parseable structured JSON, filtering of trivial values, per-instance status
+   and command isolation, unrelated corrupt-state tolerance and one export per
+   fetch command, plus fork/finish with a second-export outage, repair warnings,
+   doctor failure JSON and scoped errors for direct `up()` callers. The secrets
+   journey also asserts non-opted-in stdout inheritance
+   via `/proc` descriptor identity and unredacted neighbor logs.
 
 Fixtures use temporary state/host config outside the checkout, exposure `none`
 and isolated port ranges. Only their recorded/labeled resources are cleaned.

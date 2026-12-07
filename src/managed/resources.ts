@@ -502,10 +502,17 @@ export async function importDump(p: Plan, file: string) {
   await markDatabase(p);
 }
 const READONLY_FILE = "readonly.json";
-/** Every shared read-only password in Lizardtail's private state, for redaction. */
-export async function sharedSecrets() {
+/** Read-only passwords for this instance's main (or all mains when omitted). */
+export async function sharedSecrets(instance?: Plan) {
   const secrets: string[] = [];
-  for (const p of Object.values((await registry()).instances))
+  const candidates = instance
+    ? [
+        instance.instance === "main"
+          ? instance
+          : await mainPlan(instance).catch(() => instance),
+      ]
+    : Object.values((await registry()).instances);
+  for (const p of candidates)
     if (p.instance === "main") {
       const ro = await json<{ password?: string }>(
         path.join(p.dir, READONLY_FILE),

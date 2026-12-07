@@ -56,6 +56,56 @@ must remain running, not exit after a one-shot task. Readiness defaults to HTTP
 checked against the supervised process tree. Sustained HTTP failure withdraws
 the preview; brief reloads have a 30-second grace period.
 
+Optional host-authenticated Phase secrets:
+
+```json
+{
+  "secrets": {
+    "provider": "phase",
+    "app": "Example web",
+    "env": "Development"
+  }
+}
+```
+
+`appId` may replace `app` (and wins if both are set). Optional `path` selects a
+Phase path; omitted means Phase's root default, `""` means all paths. The setting
+is project-level; `provider` must be `"phase"`, and app selection and environment
+must be nonempty strings. Phase CLI must be on the invoking host's PATH and
+authenticated using its inherited environment (`PHASE_SERVICE_TOKEN`, plus
+`PHASE_HOST` when needed) or the user's `phase auth` login. Lizardtail runs
+`phase secrets export` directly, never through a shell. Masked `[REDACTED]`
+exports, empty/invalid results and command failures are refused.
+
+Precedence is inherited environment, project/service `envFiles`, Phase values,
+project `env`, service `env`, then managed identity/database variables. Map
+origins and ports through manifest `env` substitutions as in the example above;
+Phase cannot replace those managed substitutions or `DATABASE_URL`.
+
+`plan`, `up`, `refresh` and `exec` fetch once per CLI invocation; a failure
+aborts the
+invocation, with no stale fallback even for `exec`. `refresh` fetches before
+stopping existing services. An already-running service keeps its environment
+until `refresh`; `plan` and idempotent `up` do not restart it. Values are handed to
+the supervisor through private host state at `i/ID/phase.json` (0600, directory
+0700, atomic replacement), never the registry, plan, checkout or systemd unit.
+Older values remain in that private file to redact retained journals after
+rotation. Removing the setting stops injection and retains redaction history.
+Standalone `db migrate` and individual migration/update actions read the last
+snapshot without fetching. `refresh` actions use that invocation's fresh export;
+`finish` re-plans main after fast-forwarding, so its updates use freshly resolved
+main values through restart with no second export. Its fetch stays after the
+fast-forward to respect the merged manifest. An unforked `db fork` exports once
+before stopping or provisioning and reuses the result for restart. The
+no-stale-fallback promise applies to explicit fetch paths, rather than every
+individual action.
+
+If its own private snapshot is unreadable, `doctor` reports a failed Phase check
+in its JSON output. A successful `plan` export replaces that snapshot atomically
+and warns that earlier values are no longer available for redaction; the lost
+history cannot be reconstructed. Direct API callers of `up()` receive the same
+scoped redaction as managed CLI callers.
+
 Routes are longest-prefix first; `/` is the catch-all. Prefix stripping is only
 valid for `/prefix/*`; object storage must keep its URI unchanged. Endpoint
 names produce independent HTTPS origins. Define a `storage` endpoint targeting
@@ -147,12 +197,31 @@ Available substitutions in commands/environment:
 - `${storage.bucket}`, `${storage.accessKey}`, `${storage.secretKey}`
 - `${storage.endpoint}`, `${storage.internalEndpoint}`
 
-Managed `DATABASE_URL` always overrides dotenv values. Framework loaders must
+Managed `DATABASE_URL` always overrides dotenv, Phase and manifest values. Framework loaders must
 not overwrite it later. Additional service environment overrides project env.
 Secrets, including the read-only role's password in main's `readonly.json`, are
 held in private host state, never emitted by plan/status; Lizardtail's own
 diagnostics and shared features' captured service logs redact the read-only
-password.
+password. For Phase projects, captured service stdout/stderr and Lizardtail's
+errors and free-text diagnostic fields redact that instance's Phase values.
+Generated plan/status/doctor JSON fields and keys stay intact; `status` redacts
+`runtime.error` independently per row and doctor redacts check details. Workers
+use only their own snapshot. An unreadable snapshot does not block unrelated
+instances, and a project that never opted in retains inherited service output.
+
+Value-based redaction requires at least eight characters after trimming, for
+both full values and individual multiline lines. It skips whitespace-only and
+pure numeric values and these common config tokens (case-insensitive): `true`,
+`false`, `null`, `undefined`, `none`, `yes`, `no`, `on`, `off`, `development`,
+`production`, `staging`, `test`, `localhost`. Multiline values consisting solely
+of those tokens are also skipped. Eligible multiline/JSON-escaped values are
+redacted across stream chunks. Short or trivial credentials are not protected by
+this heuristic and must not be logged by the application. Phase failure stderr
+is entirely redacted
+because an unknown bare value cannot be safely distinguished from diagnostic
+text. Successful explicit `exec` stdout is passed through unchanged. Applications
+must still avoid logging encoded credentials or writing them into their own
+files or responses; redaction does not cover arbitrary encodings.
 
 Host file `~/.config/lizardtail/host.json`:
 
