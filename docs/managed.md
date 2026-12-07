@@ -27,6 +27,18 @@ lizardtail down                       # retains data and URL reservations
 lizardtail finish --pr 123            # merged exact head, clean feature and main required
 ```
 
+Projects can opt into host-authenticated Phase secrets with
+`"secrets": {"provider": "phase", "app": "Example web", "env": "Development"}`
+in `lizardtail.project.json`; see the [manifest reference](managed-config.md).
+`plan`, `up`, `refresh` and `exec` refetch with the host's Phase CLI authentication
+and fail closed if resolution fails. Values stay in private instance state,
+with no dotenv exports in the checkout or values in systemd units. Manifest
+environment mappings and managed database URLs keep their precedence. Use
+`refresh` to apply rotations to running services; `exec` always uses a fresh
+export and never falls back to stale state. Diagnostics and captured service
+logs redact current and previous Phase values. Explicit successful `exec`
+stdout remains the caller's output.
+
 `lizardtail db reset --instance main` rebuilds a PostgreSQL main from
 `database.seed` without destroying its data. SQLite main has no reset; the
 command refuses it. A reset refuses to start while main's database ACL has

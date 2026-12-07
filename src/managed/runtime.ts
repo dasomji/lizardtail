@@ -13,9 +13,11 @@ import {
   free,
   redact,
   rememberSecrets,
+  secretForms,
   type Plan,
 } from "./system.js";
 import { values, databaseState } from "./resources.js";
+import { phaseEnvironment, phaseSecrets } from "./secrets.js";
 import { bridgeFor, startBridge, stopBridges, type Bridge } from "./bridge.js";
 export interface Runtime {
   generation: string;
@@ -26,30 +28,42 @@ export interface Runtime {
   error?: string;
 }
 /**
- * Copy `from` to `to` with every secret redacted. Output is passed on at line
- * ends (secrets never contain newlines); a very long line is flushed early
- * except for a tail that could still hold the start of a secret.
+ * Stream output, retaining only a suffix that might start a secret. Matching
+ * spans chunks and newlines; replacement text is never itself re-redacted.
  */
 export function redactStream(from: Readable, to: Writable, secrets: string[]) {
   const decoder = new StringDecoder("utf8");
-  const keep = Math.max(0, ...secrets.map((s) => s.length - 1));
+  const forms = secretForms(secrets);
   let pending = "";
+  const flush = (final: boolean) => {
+    let output = "",
+      i = 0;
+    while (i < pending.length) {
+      const tail = pending.slice(i);
+      if (
+        !final &&
+        forms.some((s) => s.length > tail.length && s.startsWith(tail))
+      )
+        break;
+      const match = forms.find((s) => pending.startsWith(s, i));
+      if (match) {
+        output += "[redacted]";
+        i += match.length;
+      } else {
+        output += pending[i];
+        i++;
+      }
+    }
+    pending = pending.slice(i);
+    if (output) to.write(output);
+  };
   from.on("data", (chunk: Buffer) => {
     pending += decoder.write(chunk);
-    const line = pending.lastIndexOf("\n");
-    if (line >= 0) {
-      to.write(redact(pending.slice(0, line + 1), secrets));
-      pending = pending.slice(line + 1);
-    }
-    if (pending.length > 65536) {
-      const clean = redact(pending, secrets);
-      to.write(clean.slice(0, clean.length - keep));
-      pending = clean.slice(clean.length - keep);
-    }
+    flush(false);
   });
   from.on("end", () => {
     pending += decoder.end();
-    if (pending) to.write(redact(pending, secrets));
+    flush(true);
   });
 }
 export async function environment(p: Plan, service?: string) {
@@ -70,6 +84,7 @@ export async function environment(p: Plan, service?: string) {
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
     }
   }
+  Object.assign(env, await phaseEnvironment(p));
   for (const [k, x] of Object.entries({
     ...p.project.env,
     ...(service ? p.project.services[service].env : {}),
@@ -239,10 +254,12 @@ export async function worker(file: string) {
   process.once("SIGINT", () => void stop());
   // Service output of a shared read-only feature goes through redaction, so
   // main's read-only password never reaches the captured service logs.
-  const secrets =
-    (await databaseState(p)) === "shared-readonly"
+  const secrets = [
+    ...(await phaseSecrets()),
+    ...((await databaseState(p)) === "shared-readonly"
       ? [(await values(p))["database.password"]].filter(Boolean)
-      : [];
+      : []),
+  ];
   rememberSecrets(secrets);
   const start = (
     cmd: string,

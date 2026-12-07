@@ -56,6 +56,41 @@ must remain running, not exit after a one-shot task. Readiness defaults to HTTP
 checked against the supervised process tree. Sustained HTTP failure withdraws
 the preview; brief reloads have a 30-second grace period.
 
+Optional host-authenticated Phase secrets:
+
+```json
+{
+  "secrets": {
+    "provider": "phase",
+    "app": "Example web",
+    "env": "Development"
+  }
+}
+```
+
+`appId` may replace `app` (and wins if both are set). Optional `path` selects a
+Phase path; omitted means Phase's root default, `""` means all paths. The setting
+is project-level; `provider` must be `"phase"`, and app selection and environment
+must be nonempty strings. Phase CLI must be on the invoking host's PATH and
+authenticated using its inherited environment (`PHASE_SERVICE_TOKEN`, plus
+`PHASE_HOST` when needed) or the user's `phase auth` login. Lizardtail runs
+`phase secrets export` directly, never through a shell. Masked `[REDACTED]`
+exports, empty/invalid results and command failures are refused.
+
+Precedence is inherited environment, project/service `envFiles`, Phase values,
+project `env`, service `env`, then managed identity/database variables. Map
+origins and ports through manifest `env` substitutions as in the example above;
+Phase cannot replace those managed substitutions or `DATABASE_URL`.
+
+`plan`, `up`, `refresh` and `exec` fetch fresh values; a failure aborts the
+invocation, with no stale fallback even for `exec`. `refresh` fetches before
+stopping existing services. An already-running service keeps its environment
+until `refresh`; `plan` and idempotent `up` do not restart it. Values are handed to
+the supervisor through private host state at `i/ID/phase.json` (0600, directory
+0700, atomic replacement), never the registry, plan, checkout or systemd unit.
+Older values remain in that private file to redact retained journals after
+rotation. Removing the setting stops injection and retains redaction history.
+
 Routes are longest-prefix first; `/` is the catch-all. Prefix stripping is only
 valid for `/prefix/*`; object storage must keep its URI unchanged. Endpoint
 names produce independent HTTPS origins. Define a `storage` endpoint targeting
@@ -147,12 +182,18 @@ Available substitutions in commands/environment:
 - `${storage.bucket}`, `${storage.accessKey}`, `${storage.secretKey}`
 - `${storage.endpoint}`, `${storage.internalEndpoint}`
 
-Managed `DATABASE_URL` always overrides dotenv values. Framework loaders must
+Managed `DATABASE_URL` always overrides dotenv, Phase and manifest values. Framework loaders must
 not overwrite it later. Additional service environment overrides project env.
 Secrets, including the read-only role's password in main's `readonly.json`, are
 held in private host state, never emitted by plan/status; Lizardtail's own
 diagnostics and shared features' captured service logs redact the read-only
-password.
+password. For Phase projects, captured service stdout/stderr and Lizardtail's
+plan/status/doctor/logs/errors redact Phase values too, including short,
+multiline and JSON-escaped values. Phase failure stderr is entirely redacted
+because an unknown bare value cannot be safely distinguished from diagnostic
+text. Successful explicit `exec` stdout is passed through unchanged. Applications
+must still avoid logging encoded credentials or writing them into their own
+files or responses; redaction does not cover arbitrary encodings.
 
 Host file `~/.config/lizardtail/host.json`:
 

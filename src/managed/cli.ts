@@ -65,6 +65,7 @@ import {
   type DatabaseShape,
 } from "./resources.js";
 import { runReset, restorePrevious, type ResetOps } from "./reset.js";
+import { resolveSecrets, phaseSecrets } from "./secrets.js";
 const entry = fileURLToPath(new URL("../index.js", import.meta.url));
 export function portsFromServe(status: any): number[] {
   const ports = new Set<number>();
@@ -180,9 +181,11 @@ export async function plan(cwd: string, instance?: string): Promise<Plan> {
       JSON.stringify(prev.host) !== JSON.stringify(h)
     )
       throw Error("Running configuration changed; down before applying it");
+    await resolveSecrets(prev);
     return prev;
   }
   await mkdir(p.dir, { recursive: true, mode: 0o700 });
+  await resolveSecrets(p);
   r.instances[p.id] = p;
   await save(r);
   return p;
@@ -257,6 +260,7 @@ export async function down(p: Plan) {
 /** The database mode a running instance was started with. */
 const MODE_FILE = "database-mode.json";
 export async function up(p: Plan) {
+  await resolveSecrets(p);
   const finished = await json<{ stage?: string }>(
     path.join(p.dir, "finish.json"),
     {},
@@ -600,6 +604,7 @@ export async function reset(p: Plan, restore = false) {
 export async function managed(argv: string[]): Promise<boolean> {
   try {
     rememberSecrets(await sharedSecrets().catch(() => []));
+    rememberSecrets(await phaseSecrets());
     return await managedCommand(argv);
   } catch (e) {
     const secrets = await sharedSecrets().catch(() => []);
@@ -722,6 +727,7 @@ async function managedCommand(argv: string[]): Promise<boolean> {
   else if (args[0] === "down") await down(p);
   else if (args[0] === "refresh") {
     if (await exists(path.join(p.dir, RESET_FILE))) throw Error(resetPending);
+    await resolveSecrets(p);
     await down(p);
     await startDatabase(p);
     await startStorage(p);
@@ -750,6 +756,7 @@ async function managedCommand(argv: string[]): Promise<boolean> {
     await finish(p, pr);
   } else if (args[0] === "exec") {
     if (!executable.length) throw Error("Use exec -- COMMAND ARG...");
+    await resolveSecrets(p);
     await assertNotFinished(p);
     if (await exists(path.join(p.dir, RESET_FILE))) throw Error(resetPending);
     if (
@@ -791,23 +798,25 @@ async function managedCommand(argv: string[]): Promise<boolean> {
       );
   }
   console.log(
-    JSON.stringify(
-      {
-        project: p.project.project,
-        instance: p.instance,
-        root: p.root,
-        ports: p.ports,
-        urls: p.origins,
-        database: await databaseState(p),
-        unit: p.unit,
-        services: Object.entries(p.names).map(([endpoint, name]) => ({
-          endpoint,
-          name: "svc:" + name,
-          ports: ["tcp:443"],
-        })),
-      },
-      null,
-      2,
+    redact(
+      JSON.stringify(
+        {
+          project: p.project.project,
+          instance: p.instance,
+          root: p.root,
+          ports: p.ports,
+          urls: p.origins,
+          database: await databaseState(p),
+          unit: p.unit,
+          services: Object.entries(p.names).map(([endpoint, name]) => ({
+            endpoint,
+            name: "svc:" + name,
+            ports: ["tcp:443"],
+          })),
+        },
+        null,
+        2,
+      ),
     ),
   );
   return true;

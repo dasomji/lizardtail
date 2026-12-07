@@ -173,15 +173,35 @@ export async function run(
   }
 }
 const known = new Set<string>();
-/** Secrets this process must never print (shared read-only passwords). */
+/** Values and escaped/line forms that may appear in diagnostics or JSON. */
+export function secretForms(secrets: string[]) {
+  return [
+    ...new Set(
+      secrets.flatMap((s) => [
+        s,
+        JSON.stringify(s).slice(1, -1),
+        ...s.split(/\r?\n/),
+      ]),
+    ),
+  ]
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+}
+/** Secrets this process must never print. */
 export function rememberSecrets(secrets: string[]) {
-  for (const s of secrets) if (s) known.add(s);
+  for (const s of secretForms(secrets)) known.add(s);
 }
 /** Replace every occurrence of each secret (diagnostics, logs, status). */
 export function redact(text: string, secrets: string[] = []) {
-  for (const secret of [...secrets, ...known])
-    if (secret.length >= 8) text = text.split(secret).join("[redacted]");
-  return text;
+  const forms = secretForms([...secrets, ...known]);
+  if (!forms.length) return text;
+  return text.replace(
+    new RegExp(
+      forms.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"),
+      "g",
+    ),
+    "[redacted]",
+  );
 }
 export async function free(port: number): Promise<boolean> {
   const probe = (address: string): Promise<boolean> =>

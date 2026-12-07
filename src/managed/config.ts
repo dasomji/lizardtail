@@ -23,6 +23,13 @@ export interface Project {
   endpoints: Record<string, Endpoint>;
   envFiles?: string[];
   env?: Record<string, string>;
+  secrets?: {
+    provider: "phase";
+    app?: string;
+    appId?: string;
+    env: string;
+    path?: string;
+  };
   database?: {
     kind: "postgres" | "sqlite";
     image?: string;
@@ -72,6 +79,24 @@ function command(v: unknown) {
 export function validateProject(p: Project): Project {
   if (p.version !== 1) throw Error("Project version must be 1");
   assertName(p.project);
+  if (p.secrets !== undefined) {
+    const s = p.secrets;
+    const text = (v: unknown) =>
+      typeof v === "string" && !!v.trim() && !v.includes("\0");
+    if (
+      !s ||
+      s.provider !== "phase" ||
+      (!text(s.app) && !text(s.appId)) ||
+      (s.app !== undefined && !text(s.app)) ||
+      (s.appId !== undefined && !text(s.appId)) ||
+      !text(s.env) ||
+      (s.path !== undefined &&
+        (typeof s.path !== "string" || s.path.includes("\0")))
+    )
+      throw Error(
+        "secrets requires provider phase, app or appId, env and optional string path",
+      );
+  }
   if (!p.services || !Object.keys(p.services).length)
     throw Error("services required");
   for (const [n, s] of Object.entries(p.services)) {
