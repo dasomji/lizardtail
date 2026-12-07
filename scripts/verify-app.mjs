@@ -89,6 +89,7 @@ try {
     [process.execPath, "scripts/smoke-bridge.mjs"],
     [process.execPath, "scripts/smoke-resources.mjs"],
     ["python3", "scripts/smoke-finish.py"],
+    [process.execPath, "scripts/smoke-shared.mjs"],
   ]) {
     console.log("+", cmd, script);
     try {
