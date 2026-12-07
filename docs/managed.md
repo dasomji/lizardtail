@@ -30,13 +30,19 @@ lizardtail finish --pr 123            # merged exact head, clean feature and mai
 Projects can opt into host-authenticated Phase secrets with
 `"secrets": {"provider": "phase", "app": "Example web", "env": "Development"}`
 in `lizardtail.project.json`; see the [manifest reference](managed-config.md).
-`plan`, `up`, `refresh` and `exec` refetch with the host's Phase CLI authentication
+`plan`, `up`, `refresh` and `exec` fetch once per CLI invocation with the host's Phase authentication
 and fail closed if resolution fails. Values stay in private instance state,
 with no dotenv exports in the checkout or values in systemd units. Manifest
 environment mappings and managed database URLs keep their precedence. Use
 `refresh` to apply rotations to running services; `exec` always uses a fresh
 export and never falls back to stale state. Diagnostics and captured service
-logs redact current and previous Phase values. Explicit successful `exec`
+logs redact current and previous eligible Phase values for that instance only.
+Values/lines under eight characters, whitespace, numeric values and common config
+tokens such as `true` and `development` are excluded; see the manifest reference.
+Generated JSON stays intact; only free-text diagnostic fields are redacted.
+Standalone `db migrate` and individual actions use the last snapshot. `finish`
+re-plans main after fast-forwarding before running its update actions.
+Explicit successful `exec`
 stdout remains the caller's output.
 
 `lizardtail db reset --instance main` rebuilds a PostgreSQL main from

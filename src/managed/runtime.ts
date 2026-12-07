@@ -12,8 +12,9 @@ import {
   atomic,
   free,
   redact,
-  rememberSecrets,
   secretForms,
+  withSecrets,
+  rememberScopedSecrets,
   type Plan,
 } from "./system.js";
 import { values, databaseState } from "./resources.js";
@@ -106,12 +107,14 @@ export async function environment(p: Plan, service?: string) {
   return { env, v };
 }
 export async function action(p: Plan, cmd: string[], cwd?: string) {
-  const { env, v } = await environment(p);
-  return run(
-    expand(cmd[0], v),
-    cmd.slice(1).map((s) => expand(s, v)),
-    { cwd: path.resolve(p.root, cwd ?? "."), env, timeout: 300000 },
-  );
+  return withSecrets(await phaseSecrets(p), async () => {
+    const { env, v } = await environment(p);
+    return run(
+      expand(cmd[0], v),
+      cmd.slice(1).map((s) => expand(s, v)),
+      { cwd: path.resolve(p.root, cwd ?? "."), env, timeout: 300000 },
+    );
+  });
 }
 export function caddyConfig(p: Plan, sockets: Record<string, string>) {
   const servers: Record<string, unknown> = {};
@@ -202,6 +205,7 @@ export async function ownsPort(port: number, pids: number[]) {
 }
 export async function worker(file: string) {
   const p = await json<Plan>(file);
+  let secrets: string[] = [];
   const children: ChildProcess[] = [];
   const servicePids: Record<string, number> = {};
   const rt: Runtime = {
@@ -213,7 +217,7 @@ export async function worker(file: string) {
   const rtFile = path.join(p.dir, "runtime.json");
   // Supervisor errors can quote service output: redacted before they are stored.
   const saveRuntime = () =>
-    atomic(rtFile, rt.error ? { ...rt, error: redact(rt.error) } : rt);
+    atomic(rtFile, rt.error ? { ...rt, error: redact(rt.error, secrets) } : rt);
   let stopping = false;
   let resolveStop!: () => void;
   const stopped = new Promise<void>((r) => (resolveStop = r));
@@ -254,13 +258,13 @@ export async function worker(file: string) {
   process.once("SIGINT", () => void stop());
   // Service output of a shared read-only feature goes through redaction, so
   // main's read-only password never reaches the captured service logs.
-  const secrets = [
-    ...(await phaseSecrets()),
+  secrets = [
+    ...(await phaseSecrets(p)),
     ...((await databaseState(p)) === "shared-readonly"
       ? [(await values(p))["database.password"]].filter(Boolean)
       : []),
   ];
-  rememberSecrets(secrets);
+  rememberScopedSecrets(secrets);
   const start = (
     cmd: string,
     args: string[],
@@ -461,7 +465,7 @@ export async function worker(file: string) {
   } catch (e) {
     rt.status = "failed";
     rt.error = String(e);
-    console.error(redact(rt.error));
+    console.error(redact(rt.error, secrets));
     await stop();
   }
   if (rt.status === "failed") process.exitCode = 1;

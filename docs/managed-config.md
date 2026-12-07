@@ -82,7 +82,8 @@ project `env`, service `env`, then managed identity/database variables. Map
 origins and ports through manifest `env` substitutions as in the example above;
 Phase cannot replace those managed substitutions or `DATABASE_URL`.
 
-`plan`, `up`, `refresh` and `exec` fetch fresh values; a failure aborts the
+`plan`, `up`, `refresh` and `exec` fetch once per CLI invocation; a failure
+aborts the
 invocation, with no stale fallback even for `exec`. `refresh` fetches before
 stopping existing services. An already-running service keeps its environment
 until `refresh`; `plan` and idempotent `up` do not restart it. Values are handed to
@@ -90,6 +91,11 @@ the supervisor through private host state at `i/ID/phase.json` (0600, directory
 0700, atomic replacement), never the registry, plan, checkout or systemd unit.
 Older values remain in that private file to redact retained journals after
 rotation. Removing the setting stops injection and retains redaction history.
+Standalone `db migrate` and individual migration/update actions read the last
+snapshot without fetching. `refresh` actions use that invocation's fresh export;
+`finish` re-plans main after fast-forwarding, so its updates use freshly resolved
+main values (and its later `up` resolves again). The no-stale-fallback promise
+applies to the four explicit fetch commands above, rather than every action.
 
 Routes are longest-prefix first; `/` is the catch-all. Prefix stripping is only
 valid for `/prefix/*`; object storage must keep its URI unchanged. Endpoint
@@ -188,8 +194,21 @@ Secrets, including the read-only role's password in main's `readonly.json`, are
 held in private host state, never emitted by plan/status; Lizardtail's own
 diagnostics and shared features' captured service logs redact the read-only
 password. For Phase projects, captured service stdout/stderr and Lizardtail's
-plan/status/doctor/logs/errors redact Phase values too, including short,
-multiline and JSON-escaped values. Phase failure stderr is entirely redacted
+errors and free-text diagnostic fields redact that instance's Phase values.
+Generated plan/status/doctor JSON fields and keys stay intact; `status` redacts
+`runtime.error` independently per row and doctor redacts check details. Workers
+use only their own snapshot. An unreadable snapshot does not block unrelated
+instances, and a project that never opted in retains inherited service output.
+
+Value-based redaction requires at least eight characters after trimming, for
+both full values and individual multiline lines. It skips whitespace-only and
+pure numeric values and these common config tokens (case-insensitive): `true`,
+`false`, `null`, `undefined`, `none`, `yes`, `no`, `on`, `off`, `development`,
+`production`, `staging`, `test`, `localhost`. Multiline values consisting solely
+of those tokens are also skipped. Eligible multiline/JSON-escaped values are
+redacted across stream chunks. Short or trivial credentials are not protected by
+this heuristic and must not be logged by the application. Phase failure stderr
+is entirely redacted
 because an unknown bare value cannot be safely distinguished from diagnostic
 text. Successful explicit `exec` stdout is passed through unchanged. Applications
 must still avoid logging encoded credentials or writing them into their own

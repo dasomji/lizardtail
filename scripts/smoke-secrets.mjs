@@ -33,9 +33,18 @@ const lt = async (command, ...args) =>
     env: process.env,
     timeout: 120000,
   });
-let p;
+let p, plain;
 const cleanup = smokeCleanup(async () => {
-  if (p) await down(p);
+  const errors = [];
+  for (const instance of [plain, p])
+    if (instance) {
+      try {
+        await down(instance);
+      } catch (e) {
+        errors.push(e);
+      }
+    }
+  if (errors.length) throw new AggregateError(errors, "Fixture cleanup failed");
   await rm(root, { recursive: true, force: true });
 });
 const initial = "synthetic-service-secret";
@@ -43,6 +52,9 @@ const rotated = "synthetic-rotated-secret";
 const exported = (secret) => ({
   API_KEY: secret,
   SHORT: "xy",
+  BOOL: "true",
+  ONE: "1",
+  MODE: "development",
   MULTI: "first\nsecond",
   CHOICE: "phase",
   DATABASE_URL: "remote-synthetic-database",
@@ -53,7 +65,6 @@ const clean = (text) => {
   for (const value of [
     initial,
     rotated,
-    "xy",
     "first",
     "second",
     "remote-synthetic-database",
@@ -79,6 +90,7 @@ try {
     `#!${process.execPath}
 import fs from 'node:fs';
 const root = ${JSON.stringify(root)};
+fs.appendFileSync(root+'/calls', 'fetch\\n');
 if (process.env.PHASE_SERVICE_TOKEN !== 'synthetic-host-auth') process.exit(24);
 if (fs.existsSync(root + '/fail')) {process.stderr.write('synthetic-unlabelled-failure-value');process.exit(23);}
 process.stdout.write(fs.readFileSync(root + '/export.json'));
@@ -106,7 +118,7 @@ const e=process.env;
 const valid = !!e.API_KEY && e.API_KEY.startsWith('synthetic-') && e.SHORT==='xy' && e.MULTI==='first\\nsecond' && e.CHOICE==='service' && e.FILE_ONLY==='from-file' && e.DATABASE_URL.startsWith('sqlite://') && e.APP_URL.startsWith('http://127.0.0.1:') && e.PORT===process.argv[2];
 // Deliberately print synthetic values across chunks and newlines.
 process.stdout.write(e.API_KEY.slice(0, 7));
-setTimeout(()=>{process.stdout.write(e.API_KEY.slice(7)+' '+e.SHORT+' '+e.MULTI+'\\n');}, 25);
+setTimeout(()=>{process.stdout.write(e.API_KEY.slice(7)+' '+e.SHORT+' '+e.MULTI+' 1 true development\\n');}, 25);
 http.createServer((q,r)=>{r.writeHead(valid ? 200 : 503);r.end(valid ? 'phase-service-ok' : 'environment-failed');}).listen(Number(e.PORT),'127.0.0.1');
 `,
   );
@@ -157,7 +169,12 @@ http.createServer((q,r)=>{r.writeHead(valid ? 200 : 503);r.end(valid ? 'phase-se
     (await stat(path.join(p.dir, "phase.json"))).mode & 0o777,
     0o600,
   );
+  const fetches = async () =>
+    (await readFile(path.join(root, "calls"), "utf8")).trim().split("\n")
+      .length;
+  let before = await fetches();
   clean((await lt("up")).stdout);
+  assert.equal(await fetches(), before + 1, "up exports once");
   assert.equal(await (await fetch(p.origins.app)).text(), "phase-service-ok");
   const unit = await exec("systemctl", [
     "--user",
@@ -178,8 +195,61 @@ http.createServer((q,r)=>{r.writeHead(valid ? 200 : 503);r.end(valid ? 'phase-se
   ]);
   clean(journal.stdout);
   assert.match(journal.stdout, /redacted/);
+  assert.match(journal.stdout, /xy/);
+  assert.match(journal.stdout, /1 true development/);
   for (const command of ["plan", "status", "doctor", "logs"])
     clean((await lt(command)).stdout);
+  assert.equal(
+    JSON.parse((await lt("status", "--json")).stdout)[0].project,
+    "phase-smoke",
+  );
+
+  const plainRoot = path.join(root, "plain");
+  await mkdir(plainRoot);
+  const plainCli = (command, ...args) =>
+    exec(process.execPath, [cli, command, "--instance", "main", ...args], {
+      cwd: plainRoot,
+      env: process.env,
+      timeout: 120000,
+    });
+  await writeFile(
+    path.join(plainRoot, "lizardtail.project.json"),
+    JSON.stringify({
+      version: 1,
+      project: "plain-smoke",
+      env: { PORT: "${port.web}" },
+      services: {
+        web: {
+          command: [process.execPath, "server.mjs"],
+          port: true,
+          ready: { path: "/", timeoutMs: 15000 },
+        },
+      },
+      endpoints: { app: { routes: [{ path: "/", service: "web" }] } },
+    }),
+  );
+  await writeFile(
+    path.join(plainRoot, "server.mjs"),
+    `import fs from 'node:fs'; import http from 'node:http';
+const inherited=fs.readlinkSync('/proc/self/fd/1')===fs.readlinkSync('/proc/'+process.ppid+'/fd/1');
+console.log(${JSON.stringify(initial)});
+http.createServer((q,r)=>r.end(inherited?'inherited':'piped')).listen(Number(process.env.PORT),'127.0.0.1');`,
+  );
+  await plainCli("plan");
+  plain = Object.values(
+    JSON.parse(await readFile(path.join(root, "s/registry.json"), "utf8"))
+      .instances,
+  ).find((instance) => instance.root === plainRoot);
+  await plainCli("up");
+  assert.equal(
+    await (await fetch(plain.origins.app)).text(),
+    "inherited",
+    "non-opted-in worker inherits stdout",
+  );
+  assert.ok(
+    (await plainCli("logs")).stdout.includes(initial),
+    "neighbor's values do not redact plain logs",
+  );
   await writeFile(
     path.join(root, "export.json"),
     JSON.stringify(exported(rotated)),
@@ -191,7 +261,13 @@ http.createServer((q,r)=>{r.writeHead(valid ? 200 : 503);r.end(valid ? 'phase-se
     "-e",
     "if(process.env.API_KEY !== 'synthetic-rotated-secret' || process.env.CHOICE !== 'manifest' || !process.env.DATABASE_URL.startsWith('sqlite://')) process.exit(37)",
   );
+  before = await fetches();
   await lt("refresh");
+  assert.equal(
+    await fetches(),
+    before + 1,
+    "refresh exports once before stopping",
+  );
   assert.equal(await (await fetch(p.origins.app)).text(), "phase-service-ok");
   clean((await lt("logs")).stdout);
   await writeFile(path.join(root, "fail"), "");
@@ -212,6 +288,22 @@ http.createServer((q,r)=>{r.writeHead(valid ? 200 : 503);r.end(valid ? 'phase-se
   }
   // Failed refresh does not stop the existing service.
   assert.equal(await (await fetch(p.origins.app)).text(), "phase-service-ok");
+  await writeFile(
+    path.join(p.dir, "phase.json"),
+    "not-json-synthetic-sensitive",
+  );
+  await plainCli("exec", "--", process.execPath, "-e", "process.exit(0)");
+  await plainCli("refresh");
+  assert.equal(await (await fetch(plain.origins.app)).text(), "inherited");
+  const rows = JSON.parse((await plainCli("status", "--json")).stdout);
+  assert.equal(
+    rows.find((row) => row.root === plainRoot).runtime.status,
+    "ready",
+  );
+  assert.match(
+    rows.find((row) => row.root === root).runtime.error,
+    /Cannot read private Phase state/,
+  );
   for (const filename of [
     "s/registry.json",
     ...(await readdir(p.dir))

@@ -137,7 +137,11 @@ The runner builds this checkout's `dist` and invokes, in order:
    before a refresh stops the existing service. Assertions live in that script;
    `tests/secrets.test.ts` additionally covers config validation, app-ID/path/auth
    selection, invalid/masked exports, shared read-only precedence, old-value
-   redaction and streaming across chunks/newlines.
+   redaction and streaming across chunks/newlines. The same test file asserts
+   parseable structured JSON, filtering of trivial values, per-instance status
+   and command isolation, unrelated corrupt-state tolerance and one export per
+   fetch command. The secrets journey also asserts non-opted-in stdout inheritance
+   via `/proc` descriptor identity and unredacted neighbor logs.
 
 Fixtures use temporary state/host config outside the checkout, exposure `none`
 and isolated port ranges. Only their recorded/labeled resources are cleaned.

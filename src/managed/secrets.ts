@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { chmod, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import path from "node:path";
-import { registry, rememberSecrets, type Plan } from "./system.js";
+import { rememberScopedSecrets, type Plan } from "./system.js";
 
 interface PhaseState {
   env: Record<string, string>;
@@ -89,7 +89,7 @@ export async function resolveSecrets(p: Plan) {
   const redactions = [
     ...new Set([...old.redactions, ...Object.values(env)]),
   ].filter(Boolean);
-  rememberSecrets(redactions);
+  rememberScopedSecrets(redactions);
   await mkdir(p.dir, { recursive: true, mode: 0o700 });
   await chmod(p.dir, 0o700);
   const tmp = file(p) + "." + randomBytes(8).toString("hex") + ".tmp";
@@ -112,15 +112,10 @@ export async function phaseEnvironment(p: Plan) {
   const saved = await state(p);
   if (!Object.keys(saved.env).length)
     throw Error("Phase secrets not resolved; run plan first");
-  rememberSecrets(saved.redactions);
+  rememberScopedSecrets(saved.redactions);
   return saved.env;
 }
 
-export async function phaseSecrets() {
-  const all = await Promise.all(
-    Object.values((await registry()).instances).map(
-      async (p) => (await state(p)).redactions,
-    ),
-  );
-  return all.flat();
+export async function phaseSecrets(p: Plan) {
+  return (await state(p)).redactions;
 }

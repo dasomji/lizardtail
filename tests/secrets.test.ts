@@ -177,7 +177,7 @@ test("failed Phase fetch stops plan up refresh and exec before lifecycle work an
   }
 });
 
-test("Phase values are redacted from status doctor logs and exec errors including short multiline and rotated values", async () => {
+test("Phase values are redacted from free text including multiline and rotated values while short values remain", async () => {
   const f = await fixture();
   try {
     await f.cli("plan");
@@ -206,7 +206,8 @@ test("Phase values are redacted from status doctor logs and exec errors includin
     for (const cmd of ["status", "logs", "doctor"]) {
       const output = await f.cli(cmd);
       assert.match(output, /redacted/);
-      for (const value of ["synthetic-phase-value", "xy", "first", "second"])
+      assert.ok(output.includes("xy"));
+      for (const value of ["synthetic-phase-value", "first", "second"])
         assert.ok(!output.includes(value), cmd);
     }
     await assert.rejects(
@@ -427,7 +428,7 @@ test("managed shared read-only database URL overrides Phase and manifest env", a
   }
 });
 
-test("service stream redacts short multiline overlapping and escaped Phase values across chunks", async () => {
+test("service stream redacts substantial multiline overlapping and escaped Phase values across chunks", async () => {
   const { redactStream } = await import("../src/managed/runtime.js");
   const { PassThrough } = await import("node:stream");
   const from = new PassThrough(),
@@ -441,5 +442,215 @@ test("service stream redacts short multiline overlapping and escaped Phase value
   for (const byte of bytes) from.write(Buffer.from([byte]));
   from.end();
   await new Promise((r) => setImmediate(r));
-  assert.equal(output, "safe [redacted] [redacted] [redacted] [redacted] done");
+  assert.equal(output, "safe xy [redacted] [redacted] [redacted] done");
+});
+
+test("structured JSON preserves metadata and keys while free text skips trivial Phase values and lines", async () => {
+  const f = await fixture();
+  try {
+    await writeFile(
+      path.join(f.root, "export.json"),
+      JSON.stringify({
+        ONE: "1",
+        BOOL: "true",
+        MODE: "development",
+        PORT: "3000",
+        BLANK: "         ",
+        LINES: "1\ntrue\ndevelopment",
+        PROJECT: "phase-fixture",
+        COMMAND: "systemctl",
+        SECRET: "synthetic-private-value",
+      }),
+    );
+    const planned = JSON.parse(await f.cli("plan", "--json"));
+    assert.equal(planned.project, "phase-fixture");
+    assert.equal(typeof planned.ports.web, "number");
+    const p = await f.registered();
+    await writeFile(
+      path.join(p.dir, "runtime.json"),
+      JSON.stringify({
+        status: "failed",
+        error: "synthetic-private-value 1 true development 3000",
+      }),
+    );
+    const status = JSON.parse(await f.cli("status", "--json"));
+    assert.equal(status[0].project, "phase-fixture");
+    assert.equal(status[0].runtime.error, "[redacted] 1 true development 3000");
+    for (const name of ["systemctl", "ss", "caddy", "journalctl"])
+      await writeFile(
+        path.join(f.root, "bin", name),
+        `#!${process.execPath}\nprocess.stdout.write('systemctl synthetic-private-value 1 true development 3000         end');`,
+        { mode: 0o700 },
+      );
+    const checks = JSON.parse(await f.cli("doctor", "--json"));
+    assert.equal(checks.systemctl.ok, true);
+    assert.equal(
+      checks.systemctl.detail,
+      "[redacted] [redacted] 1 true development 3000         end",
+    );
+    assert.equal(
+      (await f.cli("logs")).trim(),
+      "[redacted] [redacted] 1 true development 3000         end",
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("Phase redaction belongs to each status row and selected command, leaving a non-opted-in neighbor unchanged", async () => {
+  const f = await fixture();
+  try {
+    await f.cli("plan");
+    const own = await f.registered();
+    const plainRoot = path.join(f.root, "plain");
+    await mkdir(plainRoot);
+    await writeFile(
+      path.join(plainRoot, "lizardtail.project.json"),
+      JSON.stringify({ ...project, project: "plain-project" }),
+    );
+    await f.cli("plan", "--project-dir", plainRoot);
+    const registered = JSON.parse(
+      await readFile(path.join(f.root, "s/registry.json"), "utf8"),
+    ).instances;
+    const plain = Object.values(registered).find(
+      (p: any) => p.root === plainRoot,
+    ) as import("../src/managed/system.js").Plan;
+    for (const p of [own, plain])
+      await writeFile(
+        path.join(p.dir, "runtime.json"),
+        JSON.stringify({ status: "failed", error: "synthetic-phase-value" }),
+      );
+    const status = JSON.parse(await f.cli("status"));
+    assert.equal(
+      status.find((row: any) => row.root === own.root).runtime.error,
+      "[redacted]",
+    );
+    assert.equal(
+      status.find((row: any) => row.root === plain.root).runtime.error,
+      "synthetic-phase-value",
+    );
+    for (const name of ["systemctl", "ss", "caddy", "journalctl"])
+      await writeFile(
+        path.join(f.root, "bin", name),
+        `#!${process.execPath}\nprocess.stdout.write('synthetic-phase-value');`,
+        { mode: 0o700 },
+      );
+    assert.equal(
+      (await f.cli("logs", "--project-dir", plainRoot)).trim(),
+      "synthetic-phase-value",
+    );
+    assert.equal(
+      JSON.parse(await f.cli("doctor", "--project-dir", plainRoot)).systemctl
+        .detail,
+      "synthetic-phase-value",
+    );
+    assert.equal((await f.cli("logs")).trim(), "[redacted]");
+    await assert.rejects(
+      f.cli(
+        "exec",
+        "--project-dir",
+        plainRoot,
+        "--",
+        process.execPath,
+        "-e",
+        "process.stderr.write('synthetic-phase-value');process.exit(31)",
+      ),
+      (e: Error) => {
+        assert.ok(e.message.includes("synthetic-phase-value"));
+        return true;
+      },
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("corrupt Phase state in a different instance does not abort unrelated commands or healthy status rows", async () => {
+  const f = await fixture();
+  try {
+    await f.cli("plan");
+    const own = await f.registered();
+    const plainRoot = path.join(f.root, "plain");
+    await mkdir(plainRoot);
+    await writeFile(
+      path.join(plainRoot, "lizardtail.project.json"),
+      JSON.stringify({ ...project, project: "plain-project" }),
+    );
+    await f.cli("plan", "--project-dir", plainRoot);
+    await writeFile(
+      path.join(own.dir, "phase.json"),
+      "not-json-synthetic-sensitive",
+    );
+    await f.cli("plan", "--project-dir", plainRoot);
+    await f.cli(
+      "exec",
+      "--project-dir",
+      plainRoot,
+      "--",
+      process.execPath,
+      "-e",
+      "process.stdout.write('plain-ok')",
+    );
+    const rows = JSON.parse(await f.cli("status", "--json"));
+    assert.ok(rows.some((row: any) => row.root === plainRoot));
+    assert.match(
+      rows.find((row: any) => row.root === own.root).runtime.error,
+      /Cannot read private Phase state/,
+    );
+    assert.ok(!JSON.stringify(rows).includes("not-json-synthetic-sensitive"));
+    await assert.rejects(f.cli("logs"), /Cannot read private Phase state/);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("plan up refresh and exec fetch once per invocation even when a second fetch would fail after stop", async () => {
+  const f = await fixture();
+  try {
+    await f.cli("plan");
+    const p = await f.registered();
+    await writeFile(
+      path.join(p.dir, "runtime.json"),
+      JSON.stringify({ status: "ready", endpoints: {} }),
+    );
+    await writeFile(
+      path.join(f.root, "bin/systemctl"),
+      `#!/bin/sh\nif [ "$2" = "is-active" ]; then printf active; fi\nif [ "$2" = "stop" ]; then touch '${f.root}/stopped'; fi\n`,
+      { mode: 0o700 },
+    );
+    await writeFile(
+      path.join(f.root, "bin/phase"),
+      `#!${process.execPath}
+import fs from 'node:fs';
+const root=${JSON.stringify(f.root)};
+const count=Number(fs.readFileSync(root+'/calls','utf8'))+1;
+fs.writeFileSync(root+'/calls',String(count));
+if(count>1){process.stderr.write('synthetic-outage');process.exit(23);}
+process.stdout.write(fs.readFileSync(root+'/export.json'));
+`,
+      { mode: 0o700 },
+    );
+    for (const command of ["plan", "up", "refresh", "exec"]) {
+      await writeFile(path.join(f.root, "calls"), "0");
+      await f.cli(
+        command,
+        ...(command === "exec"
+          ? [
+              "--",
+              process.execPath,
+              "-e",
+              "if(!process.env.API_KEY)process.exit(32)",
+            ]
+          : []),
+      );
+      assert.equal(
+        await readFile(path.join(f.root, "calls"), "utf8"),
+        "1",
+        command,
+      );
+    }
+    await stat(path.join(f.root, "stopped"));
+  } finally {
+    await f.cleanup();
+  }
 });

@@ -27,12 +27,18 @@ Stdout is parsed only in memory. An empty object, invalid JSON, non-string or
 NUL-containing values, invalid environment names, and masked `[REDACTED]` values
 fail closed. Export is bounded to 60 seconds and 4 MiB.
 
-`plan`, `up`, `refresh` and `exec` refetch, including when an instance is already
+`plan`, `up`, `refresh` and `exec` fetch once per CLI invocation, including when an
+instance is already
 running. A failed fetch aborts that invocation; `refresh` fetches before stopping
 anything. `exec` never falls back to the last snapshot: silently using revoked
 credentials would undermine rotation and make commands depend on past success.
-The previous snapshot is retained solely for an existing supervisor and
-diagnostic redaction. Successful `plan` or idempotent `up` does not replace a
+The snapshot also serves existing supervisors, diagnostic redaction, and
+commands without their own fetch: standalone `db migrate` and individual
+migration/update actions use the last snapshot. Actions in `refresh` use that
+invocation's fresh export. `finish` calls `plan` for main after fast-forwarding
+its checkout, so its update actions use that newly resolved main snapshot;
+its later `up` resolves main again. These paths' freshness behavior is unchanged.
+Successful `plan` or idempotent `up` does not replace a
 running process's environment; use `refresh` to restart it with new values.
 
 Precedence, lowest first:
@@ -55,10 +61,22 @@ Commands run by the invoking CLI use it too; Phase values are not substituted
 into command arguments.
 
 The same file retains previous values for redaction across rotations and retained
-journals. Lizardtail loads those values before diagnostics and errors. Service
-stdout/stderr is piped through the supervisor's redactor before journald captures
-it. Redaction covers short values, multiline values and escaped JSON/line forms,
-including across stream chunks. Phase failure stderr is **entirely redacted**,
+journals. Commands and workers load only the selected instance's values;
+`status` scopes each row independently. An unreadable snapshot is reported on
+its own status row and fails its own commands, while unrelated commands keep
+working. A project that never opted in keeps inherited service stdout/stderr.
+For opted-in services, output is redacted before journald captures it.
+
+Generated JSON metadata and keys are preserved. Redaction applies to free-text
+fields (`runtime.error`, doctor check details), command errors and logs, before
+JSON serialization. Eligible values and individual multiline segments must have
+at least eight characters after trimming. Whitespace-only values, pure numeric
+values and common config tokens (`true`, `false`, `null`, `undefined`, `none`,
+`yes`, `no`, `on`, `off`, `development`, `production`, `staging`, `test`,
+`localhost`, case-insensitive) are excluded. Multiline values made entirely of
+those trivial tokens are excluded too. Eligible full multiline values and their
+JSON-escaped forms remain protected across stream chunks; short lines are not
+redacted independently. Phase failure stderr is **entirely redacted**,
 preserving its presence and the exit code: arbitrary stderr may be an unlabelled
 value, so attempting a readable excerpt would risk disclosure. Successful
 explicit `exec` stdout remains the caller's output, as in ADR 0004; its errors
@@ -75,8 +93,10 @@ already-running service's lifetime.
 The single-user host remains trusted: the owner can read process environments
 and private state. Filesystem permissions protect values, without encryption at
 rest. Redaction matches literal/JSON/line forms, not arbitrary application
-encodings, hashes, HTTP responses or application-owned log files. Short values
-may redact coincidentally matching diagnostic text. Rotation history grows until
+encodings, hashes, HTTP responses or application-owned log files. Short or trivial credentials are not protected by
+value-based redaction;
+applications must avoid printing them. Long values can still match unrelated
+free text within the same instance. Rotation history grows until
 the private instance state is deliberately removed; keeping it protects older
 journals. Removing `secrets` stops injection but retains that redaction history.
 
