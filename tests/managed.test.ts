@@ -415,6 +415,11 @@ test("read-only setup sends only a SCRAM verifier, grants explicit reads and ena
     sql,
     /had := ARRAY\(SELECT quote_ident\(rolname\)[^;]*has_database_privilege\(oid, current_database\(\), 'TEMPORARY'\)\);\n\s*EXECUTE format\('REVOKE TEMPORARY/,
   );
+  // So does CREATE on schema public (a PUBLIC default up to PostgreSQL 14).
+  assert.match(
+    sql,
+    /had := ARRAY\(SELECT quote_ident\(rolname\)[^;]*has_schema_privilege\(oid, 'public', 'CREATE'\)\);\n\s*REVOKE CREATE ON SCHEMA public FROM PUBLIC;\n\s*FOREACH o IN ARRAY had LOOP\n\s*EXECUTE format\('GRANT CREATE ON SCHEMA public TO %s', o\);/,
+  );
   assert.doesNotMatch(sql, /FOR o IN SELECT/);
   assert.deepEqual(HBA_RULES, [
     "host app lizardtail_readonly all scram-sha-256",
@@ -990,6 +995,88 @@ test("main reset by swap-by-rename recovers from a crash between any two steps, 
     assert.equal(abortFailed.dbs.app_failed_1000_1.data, "client-write");
     assert.deepEqual(abortFailed.drops, []);
 
+    // Both of those runs crashed between any two steps (inside setAsideFailed
+    // and in createFresh's journal writes still at `migrating`), then resumed
+    // with db reset and with --restore-previous: the attempt with the
+    // client's write is kept and recorded, main's original stays intact.
+    const failedSeed = async () => {
+      const w = fresh();
+      await assert.rejects(runReset(ops(w, -1, "seed").ops));
+      w.dbs.app.data = "client-write";
+      w.calls = [];
+      return w;
+    };
+    const keptAttempt = (w: World, where: string) => {
+      assert.equal(w.dbs.app_failed_1000_1?.oid, 100, where);
+      assert.equal(w.dbs.app_failed_1000_1.data, "client-write", where);
+      assert.deepEqual(
+        w.ledger.app_failed_1000_1,
+        { oid: 100, acl: false },
+        where,
+      );
+    };
+    const crashSeen = { midSetAside: 0, interimCreate: 0, abortRefused: 0 };
+    for (const path of ["rebuild", "abort"] as const) {
+      const command = path === "rebuild" ? runReset : restorePrevious;
+      const probe = await failedSeed();
+      await command(ops(probe).ops);
+      for (let at = 0; at < probe.calls.length; at++) {
+        for (const recovery of ["resume", "restore"] as const) {
+          const w = await failedSeed();
+          const first = ops(w, at);
+          void command(first.ops);
+          await first.crash;
+          const j = w.journal;
+          const where = `${path}: crash before step ${at} (${probe.calls[at]}, phase ${j?.phase}, attempt ${j?.attempt}), ${recovery}`;
+          if (!j) {
+            // Crashed after the journal was removed: only retention and the
+            // restart were left.
+            assert.ok(["retention", "start"].includes(probe.calls[at]), where);
+            keptAttempt(w, where);
+            continue;
+          }
+          if (w.dbs.app?.oid === 100 && w.ledger.app_failed_1000_1)
+            crashSeen.midSetAside++;
+          if (j.phase === "migrating" && j.attempt === 2)
+            crashSeen.interimCreate++;
+          if (recovery === "resume" && j.aborting) {
+            // A started abort is finished by --restore-previous, not reset.
+            const before = structuredClone(w.dbs);
+            await assert.rejects(
+              runReset(ops(w).ops),
+              /putting main's previous database back is pending; rerun .*--restore-previous/,
+            );
+            assert.deepEqual(w.dbs, before, where);
+            crashSeen.abortRefused++;
+            await restorePrevious(ops(w).ops);
+            assert.equal(w.dbs.app.oid, 1, where);
+          } else if (recovery === "resume") {
+            await runReset(ops(w).ops);
+            assert.equal(w.dbs.app.data, "seeded", where);
+            assert.equal(w.dbs.app.acl, ORIGINAL_ACL, where);
+            assert.equal(w.dbs.app.settings, SETTINGS, where);
+          } else {
+            await restorePrevious(ops(w).ops);
+            assert.equal(w.dbs.app.oid, 1, where);
+          }
+          finalState(w, where);
+          keptAttempt(w, where);
+        }
+      }
+    }
+    assert.ok(
+      crashSeen.midSetAside >= 4,
+      `mid set-aside: ${crashSeen.midSetAside}`,
+    );
+    assert.ok(
+      crashSeen.interimCreate >= 4,
+      `interim create: ${crashSeen.interimCreate}`,
+    );
+    assert.ok(
+      crashSeen.abortRefused >= 2,
+      `abort refused: ${crashSeen.abortRefused}`,
+    );
+
     // After a completed reset, restore-previous swaps without dropping: the
     // seeded database is kept as a newer previous database.
     const done = structuredClone(clean);
@@ -1252,6 +1339,116 @@ test("reader probes require password authentication, not trust", async () => {
     () => assertProbes({ ...ok, denied: ok.allowed }),
     /does not reject the shared read-only login outside app/,
   );
+  // Once enabled, the right password must connect; a refusal is a failure.
+  assertProbes({ ...ok, allowed: "connected: 1\n" }, true);
+  assert.throws(() => assertProbes(ok, true), /not authenticated/);
+  assert.throws(() => assertProbes({ ...ok, allowed: "connected: 1\n" }));
+});
+test("re-validating an enabled reader that passes never sets NOLOGIN; any failed check repairs it", async () => {
+  const { ensureReader, READER_CHECK_SQL, READER_ENABLED_SQL } =
+    await import("../src/managed/readonly.js");
+  const good = {
+    allowed: "connected: 1\n",
+    wrong:
+      'FATAL:  password authentication failed for user "lizardtail_readonly"',
+    denied:
+      'FATAL:  pg_hba.conf rejects connection for host "127.0.0.1", user "lizardtail_readonly", database "postgres"',
+  };
+  const attempt = async (
+    over: {
+      enabled?: boolean;
+      pending?: boolean;
+      errors?: string[];
+      invalid?: boolean;
+      probe?: Partial<typeof good>;
+    } = {},
+  ) => {
+    const calls: string[] = [];
+    const result = await ensureReader(
+      {
+        enabled: async () => (calls.push("enabled"), over.enabled ?? true),
+        pending: async () => (calls.push("pending"), over.pending ?? false),
+        configErrors: async () => (calls.push("errors"), over.errors ?? []),
+        validate: async () => {
+          calls.push("validate");
+          if (over.invalid) throw Error("can write sample");
+        },
+        probe: async () => (calls.push("probe"), { ...good, ...over.probe }),
+      },
+      async () => void calls.push("repair (NOLOGIN first)"),
+    );
+    return { result, calls };
+  };
+  const passing = await attempt();
+  assert.equal(passing.result, "valid");
+  assert.deepEqual(passing.calls, [
+    "enabled",
+    "pending",
+    "errors",
+    "validate",
+    "probe",
+  ]);
+  for (const [why, over] of Object.entries({
+    disabled: { enabled: false },
+    marker: { pending: true },
+    "config errors": { errors: ["pg_hba.conf line 3: x"] },
+    "contract fails": { invalid: true },
+    "login refused": {
+      probe: {
+        allowed:
+          'FATAL:  role "lizardtail_readonly" is not permitted to log in',
+      },
+    },
+    trust: { probe: { wrong: "connected: 1" } },
+    "other database": { probe: { denied: "connected: 1" } },
+  })) {
+    const r = await attempt(over);
+    assert.equal(r.result, "repaired", why);
+    assert.equal(r.calls.at(-1), "repair (NOLOGIN first)", why);
+  }
+  // The checks behind "valid" only read.
+  for (const sql of [READER_CHECK_SQL, READER_ENABLED_SQL])
+    assert.doesNotMatch(
+      sql,
+      /^\s*(ALTER|GRANT|REVOKE|DROP|SET|INSERT|UPDATE|DELETE|CREATE)\b|NOLOGIN|EXECUTE format/m,
+    );
+});
+test("exec and db migrate on a shared main suspend readers first and re-validate after, also when the command fails", async () => {
+  const { changingMain } = await import("../src/managed/cli.js");
+  const plan = (instance: string, features: string) =>
+    ({
+      instance,
+      project: { database: { kind: "postgres", features } },
+    }) as any;
+  const order = async (p: any, fail = false) => {
+    const calls: string[] = [];
+    const done = changingMain(
+      p,
+      async () => {
+        calls.push("command");
+        if (fail) throw Error("command failed");
+        return "output";
+      },
+      {
+        suspend: async () => void calls.push("suspend"),
+        revalidate: async () => void calls.push("revalidate"),
+      },
+    );
+    if (fail) await assert.rejects(done, /command failed/);
+    else assert.equal(await done, "output");
+    return calls;
+  };
+  const shared = plan("main", "shared-readonly");
+  assert.deepEqual(await order(shared), ["suspend", "command", "revalidate"]);
+  assert.deepEqual(await order(shared, true), [
+    "suspend",
+    "command",
+    "revalidate",
+  ]);
+  assert.deepEqual(await order(plan("main", "copy")), ["command"]);
+  assert.deepEqual(await order(plan("feature", "shared-readonly")), [
+    "command",
+  ]);
 });
 test("a running feature's mode check compares what backs DATABASE_URL, not labels", async () => {
   const { databaseBacking } = await import("../src/managed/resources.js");

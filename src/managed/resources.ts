@@ -38,8 +38,11 @@ import {
   HBA_CHECK_SQL,
   ENABLE_SQL,
   CONFIG_ERRORS_SQL,
+  READER_CHECK_SQL,
+  READER_ENABLED_SQL,
   applyHbaPolicy,
   assertProbes,
+  ensureReader,
   type HbaOps,
 } from "./readonly.js";
 export { READONLY_ROLE } from "./readonly.js";
@@ -661,39 +664,60 @@ async function probeReadonly(main: Plan, password: string) {
       (out) => `connected: ${out}`,
       (e) => String(e),
     );
-  assertProbes({
+  return {
     allowed: await probe("app"),
     wrong: await probe("app", randomBytes(24).toString("hex")),
     denied: await probe("postgres"),
-  });
+  };
 }
 /**
- * Create or re-validate main's read-only login and enable it only after every
- * check passed: the hba file as the server parses it (before a restart when
- * the block is new or changed; see applyHbaPolicy), the privilege contract
- * (one transaction, still NOLOGIN), real connections against the loaded
- * policy, and the contract again in the transaction that finally sets LOGIN.
- * The password stays in main's private state; the server only receives a
- * SCRAM verifier. On failure the login is disabled and its sessions drained
- * first, then the previous hba file is restored.
+ * Create or re-validate main's read-only login. An enabled login that passes
+ * every check (contract, on-disk hba rules, real connections) is left as it
+ * is, so other shared features keep connecting (ensureReader). Otherwise it is
+ * disabled first and enabled only after every check passed: the hba file as
+ * the server parses it (before a restart when the block is new or changed;
+ * see applyHbaPolicy), the privilege contract (one transaction, still
+ * NOLOGIN), real connections against the loaded policy, and the contract
+ * again in the transaction that finally sets LOGIN. The password stays in
+ * main's private state; the server only receives a SCRAM verifier. On
+ * failure the login is disabled and its sessions drained first, then the
+ * previous hba file is restored.
  */
 export async function ensureReadonly(main: Plan) {
   if (main.instance !== "main" || !sharedReadonly(main))
     throw Error(
       'Shared read-only access requires main\'s manifest to set database.features "shared-readonly"',
     );
-  await psql(main, SUSPEND_SQL, "postgres");
-  await applyHbaPolicy(await hbaOps(main), async () => {
-    await psql(main, HBA_CHECK_SQL, "postgres");
-    const file = path.join(main.dir, READONLY_FILE);
+  const file = path.join(main.dir, READONLY_FILE);
+  const password = async () => {
     if (!(await exists(file)))
       await atomic(file, { password: randomBytes(24).toString("hex") });
     const { password } = await json<{ password: string }>(file);
     rememberSecrets([password]);
-    await psql(main, setupSql(scramVerifier(password)));
-    await probeReadonly(main, password);
-    await psql(main, ENABLE_SQL);
-  });
+    return password;
+  };
+  const ops = await hbaOps(main);
+  await ensureReader(
+    {
+      enabled: async () =>
+        (await exists(file)) &&
+        (await psql(main, READER_ENABLED_SQL, "postgres")).trim() === "t",
+      pending: ops.pending,
+      configErrors: ops.configErrors,
+      validate: async () => void (await psql(main, READER_CHECK_SQL)),
+      probe: async () => probeReadonly(main, await password()),
+    },
+    async () => {
+      await psql(main, SUSPEND_SQL, "postgres");
+      await applyHbaPolicy(ops, async () => {
+        await psql(main, HBA_CHECK_SQL, "postgres");
+        const secret = await password();
+        await psql(main, setupSql(scramVerifier(secret)));
+        assertProbes(await probeReadonly(main, secret));
+        await psql(main, ENABLE_SQL);
+      });
+    },
+  );
 }
 /** Terminate matching client sessions until none remain (they may take a moment to exit). */
 async function drain(main: Plan, where: string, what: string) {

@@ -76,9 +76,10 @@ main's `app` database on main's existing loopback port, using the login role
   drains its sessions, then restores the previous file (only if this run
   replaced it) and reloads.
 - Default `PUBLIC` privileges that would let it persist something (`TEMPORARY`
-  on `app`, `EXECUTE` on the large-object creators and on `SECURITY DEFINER`
-  routines) are revoked from `PUBLIC` and granted back only to the
-  non-superuser roles that effectively held them. Lizardtail's own app login is
+  on `app`, `CREATE` on schema `public` (a default up to PostgreSQL 14),
+  `EXECUTE` on the large-object creators and on `SECURITY DEFINER` routines)
+  are revoked from `PUBLIC` and granted back only to the non-superuser roles
+  that effectively held them, so a non-superuser migration role keeps them. Lizardtail's own app login is
   the superuser `postgres`, so the app is unaffected.
 - One transaction applies the grants and validates every effective write path
   (role attributes, memberships, database/schema create, table and column
@@ -87,9 +88,19 @@ main's `app` database on main's existing loopback port, using the login role
   column of `pg_authid`, the hba rules) with the role `NOLOGIN`. Only after the
   hba probes pass does a separate transaction validate again and set `LOGIN`.
   A failed check rolls back, leaves the role `NOLOGIN` and ends its sessions.
-- Every main update path (`db migrate`, `up`, `refresh`, `finish`) uses one
-  order: disable the login, terminate its sessions and wait until they are gone,
-  run update commands and migrations, re-validate, and only then re-enable.
+- Re-validating a login that is already enabled (every shared feature's `up`
+  and `exec`) first runs the same checks without changing anything: the
+  contract and the on-disk hba rules (read-only SQL), no pending-restart
+  marker or configuration errors, and real connections (the right password
+  connects to `app`, a wrong one is rejected, `postgres` is refused). If all
+  pass, the role stays `LOGIN` and other shared features keep connecting;
+  only a failed check runs the disable-then-enable path above.
+- Every main update path (`db migrate`, `exec`, `up`, `refresh`, `finish`)
+  uses one order: disable the login, terminate its sessions and wait until
+  they are gone, run update commands, migrations or the exec'd command,
+  re-validate (for `db migrate` and `exec` also when the command failed), and
+  only then re-enable. `exec` on main may run a migration too, and a grant it
+  adds must not reach shared features before the re-validation.
 - The server receives only a client-computed SCRAM verifier. The password lives
   in main's private `readonly.json`. Lizardtail redacts it from its own errors,
   `status`, `doctor`, `logs` and from the captured output of shared features'
@@ -151,7 +162,9 @@ a crash (the window between `CREATE` and the journal write) is left alone and
 reported; the next attempt uses a new name. `db reset --restore-previous`
 aborts a pending reset before `seeded` (drops this reset's own database if
 migrate never started on it, otherwise keeps it as `app_failed_<ts>_<n>`;
-renames the original back). From `seeded` on, and after a completed reset, it
+renames the original back). The abort is journaled first (`aborting`): once
+the original may be back as `app`, a plain `db reset` refuses and points to
+`--restore-previous`, and a rerun abort recognises the original by OID. From `seeded` on, and after a completed reset, it
 swaps the original (or newest previous database) back in and keeps the
 replacement as a newer `app_prev_<ts>`; that swap is journaled too (with the
 ledger entry's OID) and drops nothing.

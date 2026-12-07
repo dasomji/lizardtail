@@ -507,16 +507,30 @@ async function revalidate(main: Plan) {
   }
 }
 /**
- * Run an instance's migrations. On a shared main: suspend the read-only login,
- * wait for its sessions to exit, migrate, re-validate, and only then re-enable.
+ * Run something that may change main (db migrate, exec). On a shared main:
+ * suspend the read-only login, wait for its sessions to exit, run, then
+ * re-validate (also after a failure; a failed check keeps it disabled).
  */
+export async function changingMain<T>(
+  p: Plan,
+  change: () => Promise<T>,
+  readers = { suspend: suspendReadonly, revalidate },
+) {
+  const shared = p.instance === "main" && sharedReadonly(p);
+  if (shared) await readers.suspend(p);
+  try {
+    return await change();
+  } finally {
+    if (shared) await readers.revalidate(p);
+  }
+}
+/** Run an instance's migrations; on a shared main, see changingMain. */
 async function migrate(p: Plan) {
   const db = p.project.database!;
-  const shared = p.instance === "main" && sharedReadonly(p);
-  if (shared) await suspendReadonly(p);
-  await action(p, db.migrate, db.cwd);
-  await markDatabase(p);
-  if (shared) await revalidate(p);
+  await changingMain(p, async () => {
+    await action(p, db.migrate, db.cwd);
+    await markDatabase(p);
+  });
 }
 /**
  * Rebuild main from database.seed by swap-by-rename (reset.ts): main's data is
@@ -746,7 +760,9 @@ async function managedCommand(argv: string[]): Promise<boolean> {
       throw Error("Initialize the local database first");
     await startDatabase(p);
     await startStorage(p);
-    process.stdout.write(await action(p, executable));
+    // A command on a shared main may change it (migrations, grants): it runs
+    // like db migrate, with readers suspended and re-validated afterwards.
+    process.stdout.write(await changingMain(p, () => action(p, executable)));
     return true;
   } else if (args[0] === "db") {
     if (args[1] === "import" && dumpSource)

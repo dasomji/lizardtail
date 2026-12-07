@@ -54,7 +54,8 @@ cannot prove is its own is left alone and reported.
 database back. On a pending reset whose new database was never reachable
 (before seeding finished) it aborts: the new database is dropped (or kept as
 `app_failed_<ts>_<n>` if migrate or seed ran on it) and `app_prev_<ts>`
-renamed back to `app`, with its data, ACL and settings untouched. From then
+renamed back to `app`, with its data, ACL and settings untouched (an
+interrupted abort is finished by rerunning `--restore-previous`). From then
 on, and after a completed reset, it swaps the newest previous database in and
 keeps the current one as a newer `app_prev_<ts>`, so the swap can be repeated
 and nothing is dropped. A previous database that was set aside before it got
@@ -98,7 +99,10 @@ privilege-limited login on main's loopback port, skips migrations on `up`, and
 logging in to an app that stores sessions, needs a fork. `status` reports each
 instance's `database` as `main`, `copy`, `shared-readonly` or `forked`. Stopping
 main or its database interrupts shared features until main's database runs again;
-a feature's `up`, `exec` or `refresh` starts it. Stopping containers retains volumes; restarting resumes
+a feature's `up`, `exec` or `refresh` starts it. `exec` on a shared main runs
+like `db migrate`: shared readers are disabled and their sessions ended while
+the command runs, then re-validated. A feature's `up` or `exec` leaves an
+enabled reader that still passes every check untouched. Stopping containers retains volumes; restarting resumes
 existing state. Finishing fetches/fast-forwards main, creates a private backup,
 runs update actions/migrations and waits for supervised startup before deleting
 feature resources. It does not merge feature data rows into main or remove Git

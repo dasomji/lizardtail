@@ -316,6 +316,9 @@ CREATE OR REPLACE FUNCTION "Odd Schema".odd_tag() RETURNS text LANGUAGE sql AS $
     x.password = "smoke-app-password";
     return x.href;
   })();
+  // PostgreSQL 14 and older grant CREATE on schema public to PUBLIC: a
+  // non-superuser migration role that relies on it keeps it after the opt-in.
+  await query(mainUrl, "GRANT CREATE ON SCHEMA public TO PUBLIC");
   // Statement logging on: the read-only password must never reach the server log.
   await query(mainUrl, [
     "ALTER SYSTEM SET log_statement = 'all'",
@@ -359,6 +362,15 @@ CREATE OR REPLACE FUNCTION "Odd Schema".odd_tag() RETURNS text LANGUAGE sql AS $
   await ok(feature, "feature", "exec", "--", "true");
   assert.notEqual(await bootTime(), bootOptedIn);
   await assert.rejects(readFile(hbaMarker));
+  assert.deepEqual(
+    await rows(
+      mainUrl,
+      `SELECT has_schema_privilege('public', 'public', 'CREATE'),
+              has_schema_privilege('smoke_app', 'public', 'CREATE'),
+              has_schema_privilege('lizardtail_readonly', 'public', 'CREATE')`,
+    ),
+    ["f|t|f"],
+  );
   assert.match(started.stderr, /read-only; run lizardtail db fork/);
   assert.equal(JSON.parse(started.stdout).database, "shared-readonly");
   const sharedUrl = await url(feature, "feature");
@@ -372,6 +384,29 @@ CREATE OR REPLACE FUNCTION "Odd Schema".odd_tag() RETURNS text LANGUAGE sql AS $
     ).stdout.trim(),
     "main-data",
   );
+  // Re-validating an enabled reader that passes changes nothing: other
+  // shared clients keep connecting while a feature's exec runs.
+  {
+    let done = false;
+    const attempts = [];
+    const exec = ok(feature, "feature", "exec", "--", "true").finally(
+      () => (done = true),
+    );
+    while (!done)
+      attempts.push(
+        await query(sharedUrl, "SELECT 1").then(
+          () => "ok",
+          (e) => e.code ?? e.message,
+        ),
+      );
+    await exec;
+    assert.ok(attempts.length >= 5, `only ${attempts.length} attempts`);
+    assert.deepEqual(
+      attempts.filter((a) => a !== "ok"),
+      [],
+      "a passing validation set the reader NOLOGIN",
+    );
+  }
   await ok(feature, "feature", "refresh");
   const status = JSON.parse((await ok(feature, "feature", "status")).stdout);
   assert.equal(
@@ -465,6 +500,27 @@ CREATE TABLE IF NOT EXISTS later (v text);
   await query(mainUrl, "GRANT MAINTAIN ON sample TO PUBLIC");
   await fails(/can maintain sample/, feature, "feature", "exec", "--", "true");
   await query(mainUrl, "REVOKE MAINTAIN ON sample FROM PUBLIC");
+
+  // exec on a shared main runs like db migrate: readers are disabled and
+  // drained while the command runs, and a PUBLIC write grant it adds keeps
+  // them disabled afterwards.
+  const execMain = await ok(
+    main,
+    "main",
+    "exec",
+    "--",
+    "node",
+    wire,
+    "DO $$ BEGIN IF EXISTS (SELECT FROM pg_stat_activity WHERE usename = 'lizardtail_readonly') OR (SELECT rolcanlogin FROM pg_roles WHERE rolname = 'lizardtail_readonly') THEN RAISE EXCEPTION 'shared readers active during exec'; END IF; END $$; CREATE TABLE exec_open (v text); GRANT INSERT ON exec_open TO PUBLIC",
+  );
+  assert.match(
+    execMain.stderr,
+    /Shared read-only access stays disabled: .*can write exec_open/,
+  );
+  await denied(sharedUrl, "SELECT 1", "28000");
+  await query(mainUrl, "DROP TABLE exec_open");
+  await ok(feature, "feature", "exec", "--", "true");
+  assert.deepEqual(await rows(sharedUrl, "SELECT 1"), ["1"]);
 
   // An hba error anywhere fails closed; the file is replaced atomically and
   // the previous version is kept beside it.
@@ -944,7 +1000,7 @@ CREATE TABLE IF NOT EXISTS later (v text);
   await fails(/finished/, feature, "feature", "exec", "--", "true");
 
   console.log(
-    "PASS: shared read-only access enforced by privilege (routines, large objects, temp, column and MAINTAIN grants, pg_authid, other databases, hba errors; no plaintext in server or service logs), main refresh drains readers, fork with exact non-ASCII clone, opt-in refuses a broken on-disk hba, restarts main once (marker retried, stopped-container rollback), swap-by-rename reset (delegated grants refused up front; original kept intact with its ACL; fenced new app incl. direct grants; settings incl. a 'default' value and a search_path a migration needs carried over before migrate; failed seed, mid-swap and post-unfence crashes recover; abort keeps the failed attempt with a client write; restore at seeded keeps the fenced replacement and a second restore replays the ACL; extra dump restores like an import), up repairs a running feature's reader, copy-mode main retires it and a running shared feature refuses the stale URL, ledger-only retention of backups and previous databases, unforked, forked and repeated finish",
+    "PASS: shared read-only access enforced by privilege (routines, large objects, temp, column and MAINTAIN grants, pg_authid, other databases, hba errors; no plaintext in server or service logs), main refresh drains readers, exec on main suspends and re-validates them, a passing re-validation never disables them, CREATE on public kept for its holders, fork with exact non-ASCII clone, opt-in refuses a broken on-disk hba, restarts main once (marker retried, stopped-container rollback), swap-by-rename reset (delegated grants refused up front; original kept intact with its ACL; fenced new app incl. direct grants; settings incl. a 'default' value and a search_path a migration needs carried over before migrate; failed seed, mid-swap and post-unfence crashes recover; abort keeps the failed attempt with a client write; restore at seeded keeps the fenced replacement and a second restore replays the ACL; extra dump restores like an import), up repairs a running feature's reader, copy-mode main retires it and a running shared feature refuses the stale URL, ledger-only retention of backups and previous databases, unforked, forked and repeated finish",
   );
 } catch (error) {
   journeyError = error;

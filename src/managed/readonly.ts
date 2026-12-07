@@ -167,18 +167,24 @@ export async function applyHbaPolicy(
   }
 }
 
-/**
- * Outcomes of the reader's probe connections while it is still NOLOGIN: into
- * `app` the right password must pass authentication and only then be refused
- * the login, a wrong one must fail authentication (so the rule is a password
- * method, not `trust`), and any other database must be rejected by pg_hba.conf.
- */
-export function assertProbes(r: {
+export interface Probes {
   allowed: string;
   wrong: string;
   denied: string;
-}) {
-  if (!new RegExp(`role "${role}" is not permitted to log in`).test(r.allowed))
+}
+/**
+ * Outcomes of the reader's probe connections. Into `app` the right password
+ * must pass authentication and then, while the role is still NOLOGIN, be
+ * refused the login (once enabled, connect); a wrong one must fail
+ * authentication (so the rule is a password method, not `trust`), and any
+ * other database must be rejected by pg_hba.conf.
+ */
+export function assertProbes(r: Probes, enabled = false) {
+  if (
+    enabled
+      ? !/^connected: 1\s*$/.test(r.allowed)
+      : !new RegExp(`role "${role}" is not permitted to log in`).test(r.allowed)
+  )
     throw Error(
       `Shared read-only login is not authenticated into main's app database by the loaded pg_hba.conf: ${r.allowed}`,
     );
@@ -245,8 +251,13 @@ BEGIN
   FOREACH o IN ARRAY had LOOP
     EXECUTE format('GRANT TEMPORARY ON DATABASE %I TO %s', current_database(), o);
   END LOOP;
+  -- CREATE on schema public (a PUBLIC default up to PostgreSQL 14): same treatment.
   IF EXISTS (SELECT FROM pg_namespace WHERE nspname = 'public') THEN
+    had := ${holders("has_schema_privilege(oid, 'public', 'CREATE')")};
     REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+    FOREACH o IN ARRAY had LOOP
+      EXECUTE format('GRANT CREATE ON SCHEMA public TO %s', o);
+    END LOOP;
   END IF;
   -- Large objects need no table privilege to create: move the creators off PUBLIC.
   FOR x IN SELECT p.oid, p.oid::regprocedure AS f FROM pg_proc p
@@ -362,6 +373,51 @@ BEGIN
     RAISE EXCEPTION '${role} can read pg_authid; refusing shared access';
   END IF;
 END $$;`;
+/** An enabled reader's checks: the privilege contract and the on-disk hba rules; read-only. */
+export const READER_CHECK_SQL = `${validateSql}
+${HBA_CHECK_SQL}`;
+/** `t` while the reader may log in with its read-only default. */
+export const READER_ENABLED_SQL = `SELECT rolcanlogin AND 'default_transaction_read_only=on' = ANY(coalesce(rolconfig, '{}'))
+  FROM pg_roles WHERE rolname = '${role}';
+`;
+/** Checks on an enabled reader; none of them changes anything. */
+export interface ReaderChecks {
+  /** READER_ENABLED_SQL (and the password file exists). */
+  enabled(): Promise<boolean>;
+  /** The hba marker: a replaced file still awaits its restart and validation. */
+  pending(): Promise<boolean>;
+  configErrors(): Promise<string[]>;
+  /** READER_CHECK_SQL. */
+  validate(): Promise<void>;
+  /** Probe connections as the reader (as in assertProbes, login enabled). */
+  probe(): Promise<Probes>;
+}
+/**
+ * Re-validate the reader while other shared features keep connecting: an
+ * enabled reader that passes every check is left exactly as it is. Only a
+ * disabled reader or a failed check leads to `repair`, which disables the
+ * login first and enables it again only after the full setup and probes.
+ */
+export async function ensureReader(
+  checks: ReaderChecks,
+  repair: () => Promise<void>,
+) {
+  try {
+    if (
+      (await checks.enabled()) &&
+      !(await checks.pending()) &&
+      !(await checks.configErrors()).length
+    ) {
+      await checks.validate();
+      assertProbes(await checks.probe(), true);
+      return "valid";
+    }
+  } catch {
+    // The repair repeats every check and reports what fails.
+  }
+  await repair();
+  return "repaired";
+}
 /** The last step, after probes: validate again and enable LOGIN in one transaction. */
 export const ENABLE_SQL = `BEGIN;
 ${validateSql}

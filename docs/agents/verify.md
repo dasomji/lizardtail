@@ -101,7 +101,11 @@ The runner builds this checkout's `dist` and invokes, in order:
    `pg_hba`; column and `MAINTAIN` grants to `PUBLIC` and an hba error disable the
    login; the password never appears in the statement log, `lizardtail logs` or
    the service journal. Refreshing main ends a reader's session and its update
-   command asserts no reader is enabled or connected. `db migrate` asks for a
+   command asserts no reader is enabled or connected, and so does a command
+   run with `exec` on main; a `PUBLIC` write grant that command adds keeps the
+   reader disabled. Shared clients keep connecting while a feature's `exec`
+   re-validates a passing reader. A role relying on PostgreSQL 14's `CREATE`
+   on schema `public` keeps it after the opt-in. `db migrate` asks for a
    fork; `db fork` restarts the feature on an exact non-ASCII copy. A syntax
    error in main's `pg_hba.conf` before the first opt-in makes the opt-in
    refuse without writing the file or restarting main. Opting in restarted

@@ -70,6 +70,8 @@ export interface ResetJournal {
   resetOid?: number;
   /** Extra plain dump of the original data. */
   backup?: string;
+  /** --restore-previous started aborting this reset; only it may finish. */
+  aborting?: boolean;
 }
 export interface RestoreJournal {
   kind: "restore";
@@ -172,12 +174,13 @@ async function dropAttempt(ops: ResetOps, j: ResetJournal, cat: Catalog) {
 /**
  * A migrate or seed ran on the current attempt (now `app`), so it is never
  * dropped: rename it to app_failed_<ts>_<attempt> and record it in the ledger.
- * Without `app`, it was already set aside (or a later attempt is being built).
+ * Without `app`, it was already set aside (or a later attempt is being built);
+ * with the original back as `app`, an interrupted abort already got past it.
  */
 async function setAsideFailed(ops: ResetOps, j: ResetJournal) {
   const n = ops.names(j.ts);
   const cat = await ops.catalog();
-  if (!cat[n.app]) return;
+  if (!cat[n.app] || cat[n.app].oid === j.appOid) return;
   const failed = `${n.failed}_${j.attempt ?? 0}`;
   if (cat[n.app].oid !== j.resetOid || cat[failed]) throw unexpected(n, cat);
   await ops.remember(failed, j.resetOid, false);
@@ -218,6 +221,10 @@ export async function runReset(ops: ResetOps) {
   if (j?.kind === "restore")
     throw Error(
       "A restore of main's previous database is pending; rerun lizardtail db reset --instance main --restore-previous",
+    );
+  if (j?.aborting)
+    throw Error(
+      "Aborting the interrupted reset and putting main's previous database back is pending; rerun lizardtail db reset --instance main --restore-previous",
     );
   if (j)
     ops.log(
@@ -409,6 +416,11 @@ export async function restorePrevious(ops: ResetOps) {
       j.resetOid!,
       j.phase === "unfenced",
     );
+  } else if (j.kind === "reset" && !j.aborting) {
+    // From here on the original may be back as `app`: only this abort may
+    // finish, a resumed reset would find main in a state it did not create.
+    j = { ...j, aborting: true };
+    await ops.save(j);
   }
   await settle(ops);
   let cat = await ops.catalog();
