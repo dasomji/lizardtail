@@ -38,7 +38,7 @@ const {
 } = await import("../dist/managed/resources.js");
 // Same pinned image as smoke-resources.mjs (verify:app preflights it there).
 const image =
-  "postgres:17-bookworm@sha256:051f7b7b3abdd564d5d1bd1e8c4b9c1b6e77087d1dd22020ede611c096a272e0";
+  "postgres:17.12-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7";
 const main = path.join(root, "main");
 const feature = path.join(root, "feature");
 const reader = path.join(root, "reader");
