@@ -183,7 +183,7 @@ instance (main included) after changing these options. SQLite uses `{"kind":"sql
 "migrate":["php","artisan","migrate","--force"]}` and copies the existing
 main source using Python's backup API. Features always copy initialized main.
 
-Optional storage: `{"image":"chrislusf/seaweedfs:4.45@sha256:PINNED_DIGEST"}`.
+Optional storage: `{"image":"chrislusf/seaweedfs:4.56@sha256:PINNED_DIGEST"}`.
 Never change a populated container's image in place; the runtime rejects that
 change pending a deliberate database/storage upgrade.
 
