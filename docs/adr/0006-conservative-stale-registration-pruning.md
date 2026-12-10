@@ -33,6 +33,19 @@ to traverse. Partial SQL dumps and SQLite sidecars count as retained data.
 See `src/managed/prune.ts#resources`, `src/managed/prune.ts#safeDirectory` and
 `src/managed/prune.ts#dataFiles`.
 
+Disabled, unloaded unit files also block cleanup: removing the runtime record
+would lose the bridge identities needed for their normal removal. Inspect the
+same unit directory as bridge cleanup, without modifying its files.
+See `src/managed/prune.ts#resources`, `src/managed/bridge.ts#unitDir` and
+`src/managed/bridge.ts#stopBridges`.
+
+Probe Docker's rootless security options once per context with a 10-second
+deadline, and remember failures for the rest of the run. Resource listings use
+the same deadline and a failure also blocks that context. This prevents a hung
+daemon multiplying its timeout across stale registrations while the global lock
+is held. A transient failure requires a later prune invocation to try again.
+See `src/managed/prune.ts#dockerReady` and `src/managed/prune.ts#resources`.
+
 The registry is saved before state removal; a failed removal restores its
 registration and reports the directory. Limitation: a crash between the registry
 write and state deletion can leave an unregistered state directory. Limitation:

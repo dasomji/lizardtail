@@ -31,16 +31,27 @@ lizardtail prune                     # remove eligible registrations and their s
 
 `prune` considers only registrations whose checkout root no longer exists. It
 prints JSON with `pruned` (IDs, instance labels and roots), `skipped` (IDs and
-blocking-resource reasons), and `kept` (roots that still exist). In `--dry-run`,
+blocking-resource reasons), and `kept` (count of registrations whose root still
+exists). In `--dry-run`,
 `pruned` lists what would be removed; registry and instance state remain unchanged.
 It operates across the registry without requiring a manifest in the current
 directory. Unknown options are refused. See `src/managed/cli.ts#managedCommand`
 and `src/managed/prune.ts#prune`.
 
-A stale registration is skipped while any matching systemd user unit is loaded,
-or a container (including stopped containers) or volume in its configured rootless
+A stale registration is skipped while any matching systemd user unit is loaded
+or any `lizardtail-<id>*` unit file remains in the systemd user unit directory,
+including disabled, unloaded bridge files. The directory is the same one used by
+bridge cleanup (`src/managed/bridge.ts#unitDir`). It also skips when a container
+(including stopped containers) or volume in its configured rootless
 Docker context has its instance label or `lizardtail-<id>-` name prefix. Failed
-probes also block pruning. SQLite files and sidecars, SQL dumps/imports (including
+probes or an unreadable unit directory also block pruning. Docker's rootless
+security options are probed once per context per run with a 10-second timeout;
+Docker resource listings also time out after 10 seconds. A failed Docker probe
+blocks all remaining candidates in that context for this run, without retrying
+the daemon (`src/managed/prune.ts#dockerReady`, `src/managed/prune.ts#resources`).
+An inaccessible checkout root or missing state-directory/host metadata is skipped
+as unsafe (`src/managed/prune.ts#prune`, `src/managed/prune.ts#safeDirectory`).
+SQLite files and sidecars, SQL dumps/imports (including
 partial files), backups and symlinks in state are reported by path and preserved;
 file contents are never printed. A stale `main` is retained while another
 registration shares its project name or common checkout, even if that sibling is

@@ -1,9 +1,49 @@
 import { stat, lstat, realpath, rm, readdir } from "node:fs/promises";
 import path from "node:path";
 import { registry, save, run, stateHome, type Plan } from "./system.js";
-import { rootless, BACKUP } from "./resources.js";
+import { BACKUP } from "./resources.js";
+import { unitDir } from "./bridge.js";
 
-async function resources(p: Plan): Promise<string[]> {
+const PROBE_TIMEOUT = 10000;
+type DockerContexts = Map<string, string | undefined>;
+const dockerFailure = (context: string) =>
+  `Cannot inspect rootless Docker resources in context ${context} (probe failed or timed out)`;
+
+/** Probe each daemon once per run; a failure blocks all of its candidates. */
+async function dockerReady(context: string, contexts: DockerContexts) {
+  if (!contexts.has(context)) {
+    let failure: string | undefined;
+    try {
+      const options: unknown = JSON.parse(
+        await run(
+          "docker",
+          [
+            "--context",
+            context,
+            "info",
+            "--format",
+            "{{json .SecurityOptions}}",
+          ],
+          { timeout: PROBE_TIMEOUT },
+        ),
+      );
+      if (
+        !Array.isArray(options) ||
+        !options.some(
+          (option: unknown) =>
+            typeof option === "string" && option.includes("rootless"),
+        )
+      )
+        throw Error("Docker is not rootless");
+    } catch {
+      failure = dockerFailure(context);
+    }
+    contexts.set(context, failure);
+  }
+  return contexts.get(context);
+}
+
+async function resources(p: Plan, contexts: DockerContexts): Promise<string[]> {
   const reasons: string[] = [];
   try {
     const units = await run("systemctl", [
@@ -24,31 +64,44 @@ async function resources(p: Plan): Promise<string[]> {
     reasons.push(`Cannot inspect systemd user units for lizardtail-${p.id}*`);
   }
   try {
-    // Validate the configured context before listing, including instances with no DB.
-    await rootless(p);
+    for (const file of await readdir(unitDir()))
+      if (file.startsWith(`lizardtail-${p.id}`))
+        reasons.push(`systemd unit file: ${path.join(unitDir(), file)}`);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT")
+      reasons.push(`Cannot inspect systemd user unit directory: ${unitDir()}`);
+  }
+  const context = p.host.dockerContext;
+  const failure = await dockerReady(context, contexts);
+  if (failure) return [...reasons, failure];
+  try {
     for (const kind of ["container", "volume"]) {
       for (const filter of [
         `label=dev.lizardtail.instance=${p.id}`,
         `name=^lizardtail-${p.id}-`,
       ]) {
-        const names = await run("docker", [
-          "--context",
-          p.host.dockerContext,
-          ...(kind === "container" ? ["ps", "--all"] : ["volume", "ls"]),
-          "--filter",
-          filter,
-          "--format",
-          kind === "container" ? "{{.Names}}" : "{{.Name}}",
-        ]);
+        const names = await run(
+          "docker",
+          [
+            "--context",
+            p.host.dockerContext,
+            ...(kind === "container" ? ["ps", "--all"] : ["volume", "ls"]),
+            "--filter",
+            filter,
+            "--format",
+            kind === "container" ? "{{.Names}}" : "{{.Name}}",
+          ],
+          { timeout: PROBE_TIMEOUT },
+        );
         for (const name of names.trim().split("\n").filter(Boolean))
           reasons.push(`Docker ${kind}: ${name}`);
       }
     }
   } catch {
     // Do not echo probe errors: diagnostics may contain private host output.
-    reasons.push(
-      `Cannot inspect rootless Docker resources in context ${p.host.dockerContext}`,
-    );
+    const failure = dockerFailure(context);
+    contexts.set(context, failure);
+    reasons.push(failure);
   }
   return [...new Set(reasons)];
 }
@@ -79,6 +132,7 @@ async function dataFiles(dir: string): Promise<string[]> {
 /** Refuse aliases and symlinked parents before inspecting any instance files. */
 async function safeDirectory(id: string, p: Plan) {
   if (id !== p.id || !/^[a-f0-9]{16}$/.test(id)) return false;
+  if (typeof p.dir !== "string" || !p.dir) return false;
   const expected = path.resolve(stateHome(), "i", id);
   if (path.resolve(p.dir) !== expected) return false;
   const home = await realpath(stateHome());
@@ -116,6 +170,7 @@ async function missing(root: string) {
 export async function prune(dryRun = false) {
   const r = await registry();
   const registered = Object.values(r.instances);
+  const contexts: DockerContexts = new Map();
   const pruned: { id: string; instance: string; root: string }[] = [];
   const skipped: { id: string; reasons: string[] }[] = [];
   let kept = 0;
@@ -129,6 +184,18 @@ export async function prune(dryRun = false) {
       skipped.push({ id, reasons: [`Cannot inspect checkout: ${p.root}`] });
       continue;
     }
+    if (
+      typeof p.host?.dockerContext !== "string" ||
+      !p.host.dockerContext.trim()
+    ) {
+      skipped.push({
+        id,
+        reasons: [
+          "Unsafe registration: missing or invalid host Docker context",
+        ],
+      });
+      continue;
+    }
     let safe = false;
     try {
       safe = await safeDirectory(id, p);
@@ -137,7 +204,10 @@ export async function prune(dryRun = false) {
       skipped.push({ id, reasons: [`Unsafe state directory: ${p.dir}`] });
       continue;
     }
-    const reasons = [...(await resources(p)), ...(await dataFiles(p.dir))];
+    const reasons = [
+      ...(await resources(p, contexts)),
+      ...(await dataFiles(p.dir)),
+    ];
     if (p.instance === "main")
       for (const other of registered)
         if (
