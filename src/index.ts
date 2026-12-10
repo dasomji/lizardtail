@@ -63,6 +63,7 @@ export function printUsage(): void {
   lizardtail db import --source-env-file FILE | db migrate
   lizardtail exec -- COMMAND ARG...
   lizardtail finish --pr NUMBER
+  lizardtail prune [--dry-run]          Remove safe stale registrations (JSON)
   Options: --instance NAME, --project-dir PATH, --json
   Main is explicitly registered with --instance main; feature identities are automatic.
   See docs/managed.md and docs/managed-config.md for setup and data lifecycle.

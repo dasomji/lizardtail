@@ -67,6 +67,7 @@ import {
 } from "./resources.js";
 import { runReset, restorePrevious, type ResetOps } from "./reset.js";
 import { resolveSecrets, phaseSecrets } from "./secrets.js";
+import { prune } from "./prune.js";
 const entry = fileURLToPath(new URL("../index.js", import.meta.url));
 export function portsFromServe(status: any): number[] {
   const ports = new Set<number>();
@@ -641,12 +642,21 @@ async function managedCommand(argv: string[]): Promise<boolean> {
     "exec",
     "finish",
     "init",
+    "prune",
   ];
   const locked = argv[0] === "_managed-locked";
   if (locked) argv = argv.slice(1);
   if (!commands.includes(argv[0])) return false;
   if (!locked && !["status", "logs", "doctor"].includes(argv[0])) {
     process.exitCode = await withLock(argv, entry);
+    return true;
+  }
+  if (argv[0] === "prune") {
+    if (argv.slice(1).some((arg) => !["--dry-run", "--json"].includes(arg)))
+      throw Error("Use prune [--dry-run]");
+    console.log(
+      JSON.stringify(await prune(argv.includes("--dry-run")), null, 2),
+    );
     return true;
   }
   const separator = argv.indexOf("--");
