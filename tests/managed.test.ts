@@ -1633,3 +1633,649 @@ test("redaction removes shared secrets from diagnostics and streamed service out
   assert.match(failure, /failed \(3\)/);
   assert.ok(!failure.includes(secret.slice(-20)), failure.slice(0, 80));
 });
+
+// The public CLI is the pruning seam; every host probe stays in these fixtures.
+async function pruneFixture() {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "lt-prune-"));
+  const state = path.join(temp, "state");
+  const bin = path.join(temp, "bin");
+  await mkdir(bin);
+  await writeFile(
+    path.join(temp, "host.json"),
+    JSON.stringify({ exposure: "none" }),
+  );
+  const env = {
+    ...process.env,
+    PATH: `${bin}:${process.env.PATH}`,
+    LIZARDTAIL_STATE_DIR: state,
+    LIZARDTAIL_HOST_CONFIG: path.join(temp, "host.json"),
+    XDG_CONFIG_HOME: path.join(temp, "config"),
+    PRUNE_FIXTURE: temp,
+  };
+  for (const command of ["systemctl", "docker", "tailscale"])
+    await writeFile(
+      path.join(bin, command),
+      `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.PRUNE_FIXTURE + '/probes', JSON.stringify(['${command}', ...args]) + '\\n');
+const all = JSON.parse(fs.readFileSync(process.env.PRUNE_FIXTURE + '/responses', 'utf8'));
+const probes = all.contexts?.[args[1]] ?? all;
+const key = '${command}' === 'systemctl' ? 'units' : args[2] === 'info' ? 'info' : args[2] === 'ps' ? 'containers' : 'volumes';
+if ('${command}' === 'tailscale' || probes.fail === key) process.exit(1);
+if ('${command}' === 'docker' && (args[0] !== '--context' || !['rootless', 'second-rootless'].includes(args[1]))) process.exit(1);
+const output = probes[key] ?? (key === 'info' ? '["name=rootless"]' : '');
+if (key === 'info' && probes.stallMs) setTimeout(() => process.stdout.write(output), probes.stallMs);
+else process.stdout.write(output);
+`,
+      { mode: 0o700 },
+    );
+  await writeFile(path.join(temp, "responses"), "{}");
+  const cli = (...args: string[]) =>
+    run(process.execPath, [path.resolve("dist/index.js"), ...args], {
+      cwd: temp,
+      env,
+    });
+  const entries = async () =>
+    JSON.parse(await readFile(path.join(state, "registry.json"), "utf8"))
+      .instances as Record<string, import("../src/managed/system.js").Plan>;
+  const add = async (
+    instance: string,
+    root = path.join(temp, "checkout"),
+    name = "demo",
+  ) => {
+    await mkdir(root, { recursive: true });
+    await writeFile(
+      path.join(root, "lizardtail.project.json"),
+      JSON.stringify({ ...project, project: name }),
+    );
+    await cli("plan", "--project-dir", root, "--instance", instance);
+    const p = Object.values(await entries()).find(
+      (p) => p.instance === instance,
+    )!;
+    await writeFile(path.join(p.dir, "fixture.json"), "{}");
+    return p;
+  };
+  return {
+    temp,
+    state,
+    cli,
+    entries,
+    add,
+    cleanup: () => rm(temp, { recursive: true, force: true }),
+  };
+}
+
+test("prune dry-run preserves state, then removes only missing checkouts and frees reservations", async () => {
+  const f = await pruneFixture();
+  try {
+    const stale = await f.add("stale");
+    const live = await f.add("live", path.join(f.temp, "live"));
+    await writeFile(path.join(stale.dir, "finish.json"), '{"stage":"cleaned"}');
+    await rm(stale.root, { recursive: true });
+    const before = await readFile(path.join(f.state, "registry.json"), "utf8");
+    const dry = JSON.parse(await f.cli("prune", "--dry-run"));
+    assert.deepEqual(
+      dry.pruned.map((p: any) => p.id),
+      [stale.id],
+    );
+    assert.deepEqual(dry.skipped, []);
+    assert.equal(dry.kept, 1);
+    assert.equal(
+      await readFile(path.join(f.state, "registry.json"), "utf8"),
+      before,
+    );
+    assert.equal(
+      await readFile(path.join(stale.dir, "finish.json"), "utf8"),
+      '{"stage":"cleaned"}',
+    );
+    const result = JSON.parse(await f.cli("prune"));
+    assert.deepEqual(result, dry);
+    assert.deepEqual(Object.keys(await f.entries()), [live.id]);
+    await assert.rejects(readFile(path.join(stale.dir, "finish.json")), {
+      code: "ENOENT",
+    });
+    await readFile(path.join(live.dir, "fixture.json"));
+    const replacement = await f.add(
+      "replacement",
+      path.join(f.temp, "replacement"),
+    );
+    assert.equal(replacement.ports.web, stale.ports.web);
+    assert.deepEqual(JSON.parse(await f.cli("prune")), {
+      pruned: [],
+      skipped: [],
+      kept: 2,
+    });
+    const probes = await readFile(path.join(f.temp, "probes"), "utf8");
+    assert.doesNotMatch(probes, /tailscale|stop|remove|destroy/);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("prune reports loaded units, labelled Docker resources and name-only resources", async () => {
+  const f = await pruneFixture();
+  try {
+    const p = await f.add("blocked");
+    await rm(p.root, { recursive: true });
+    const cases = [
+      {
+        units: `lizardtail-${p.id}.service loaded inactive dead supervisor\nlizardtail-${p.id}-gateway.socket loaded active listening bridge\n`,
+        resource: `lizardtail-${p.id}-gateway.socket`,
+      },
+      {
+        containers: "labelled-foreign-name\n",
+        resource: "labelled-foreign-name",
+      },
+      {
+        containers: `lizardtail-${p.id}-db\n`,
+        resource: `lizardtail-${p.id}-db`,
+      },
+      { volumes: "labelled-volume\n", resource: "labelled-volume" },
+      {
+        volumes: `lizardtail-${p.id}-storage\n`,
+        resource: `lizardtail-${p.id}-storage`,
+      },
+    ];
+    for (const { resource, ...response } of cases) {
+      await writeFile(path.join(f.temp, "responses"), JSON.stringify(response));
+      const result = JSON.parse(await f.cli("prune"));
+      assert.deepEqual(result.pruned, []);
+      assert.equal(result.skipped[0].id, p.id);
+      assert.ok(
+        result.skipped[0].reasons.some((reason: string) =>
+          reason.includes(resource),
+        ),
+        JSON.stringify(result),
+      );
+      assert.ok((await f.entries())[p.id]);
+      await readFile(path.join(p.dir, "fixture.json"));
+    }
+    const probes = (await readFile(path.join(f.temp, "probes"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[]);
+    for (const kind of ["ps", "volume"])
+      for (const filter of [
+        `label=dev.lizardtail.instance=${p.id}`,
+        `name=^lizardtail-${p.id}-`,
+      ])
+        assert.ok(
+          probes.some((args) => args[3] === kind && args.includes(filter)),
+          `${kind}: ${filter}`,
+        );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("prune fails closed when systemd or rootless Docker cannot be inspected", async () => {
+  const f = await pruneFixture();
+  try {
+    const p = await f.add("unverified");
+    await rm(p.root, { recursive: true });
+    for (const fail of ["units", "info", "containers", "volumes"]) {
+      await writeFile(path.join(f.temp, "responses"), JSON.stringify({ fail }));
+      const result = JSON.parse(await f.cli("prune"));
+      assert.deepEqual(result.pruned, []);
+      assert.match(
+        result.skipped[0].reasons.join(" "),
+        /Cannot inspect.*(systemd|Docker)/,
+      );
+      assert.ok((await f.entries())[p.id]);
+    }
+    await writeFile(
+      path.join(f.temp, "responses"),
+      JSON.stringify({ info: '["name=seccomp"]' }),
+    );
+    assert.match(
+      JSON.parse(await f.cli("prune")).skipped[0].reasons.join(" "),
+      /rootless/,
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("prune preserves SQLite sidecars, SQL imports, partial dumps and backups by filename", async () => {
+  const f = await pruneFixture();
+  try {
+    const files = [
+      "database.sqlite",
+      "database.sqlite-wal",
+      "database.sqlite-shm",
+      "database.sqlite-journal",
+      "import.sql",
+      "clone-123.sql",
+      "backup-123.sqlite",
+      "backup-123.sql",
+      "import.sql.123.abcdef.tmp",
+      "nested/snapshot.db",
+      "backups/snapshot",
+      "nested/restore.dump",
+      "snapshot.backup",
+      "snapshot.bak",
+    ];
+    const plans = [];
+    for (const [i, file] of files.entries()) {
+      const p = await f.add(`data-${i}`);
+      const target = path.join(p.dir, file);
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, "private-fixture-content");
+      plans.push(p);
+    }
+    await rm(plans[0].root, { recursive: true });
+    const result = JSON.parse(await f.cli("prune"));
+    assert.deepEqual(result.pruned, []);
+    assert.equal(result.skipped.length, files.length);
+    for (const [i, p] of plans.entries()) {
+      const row = result.skipped.find((row: any) => row.id === p.id);
+      assert.ok(
+        row.reasons.some((reason: string) =>
+          reason.includes(
+            path.join(
+              p.dir,
+              files[i] === "backups/snapshot" ? "backups" : files[i],
+            ),
+          ),
+        ),
+      );
+      assert.equal(
+        await readFile(path.join(p.dir, files[i]), "utf8"),
+        "private-fixture-content",
+      );
+    }
+    assert.doesNotMatch(JSON.stringify(result), /private-fixture-content/);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("prune refuses escaped, aliased or symlinked state paths without reading targets", async () => {
+  const { symlink, rename } = await import("node:fs/promises");
+  const f = await pruneFixture();
+  try {
+    const p = await f.add("unsafe");
+    const neighbor = await f.add("neighbor", path.join(f.temp, "live"));
+    await rm(p.root, { recursive: true });
+    const original = await f.entries();
+    for (const dir of [
+      f.temp,
+      path.join(f.state, "i"),
+      neighbor.dir,
+      path.join(f.state, "i", "..", "outside"),
+    ]) {
+      await writeFile(
+        path.join(f.state, "registry.json"),
+        JSON.stringify({ instances: { ...original, [p.id]: { ...p, dir } } }),
+      );
+      const result = JSON.parse(await f.cli("prune"));
+      assert.deepEqual(result.pruned, []);
+      assert.match(
+        result.skipped[0].reasons.join(" "),
+        /Unsafe state directory/,
+      );
+    }
+    await writeFile(
+      path.join(f.state, "registry.json"),
+      JSON.stringify({ instances: original }),
+    );
+    const outside = path.join(f.temp, "outside");
+    await mkdir(outside);
+    await writeFile(
+      path.join(outside, "credentials.json"),
+      "private-target-content",
+    );
+    await rename(p.dir, p.dir + "-saved");
+    await symlink(outside, p.dir);
+    let result = JSON.parse(await f.cli("prune"));
+    assert.deepEqual(result.pruned, []);
+    assert.match(
+      result.skipped[0].reasons.join(" "),
+      /symlink|Unsafe state directory/,
+    );
+    assert.equal(
+      await readFile(path.join(outside, "credentials.json"), "utf8"),
+      "private-target-content",
+    );
+    await rm(p.dir);
+    await rename(p.dir + "-saved", p.dir);
+    await symlink(outside, path.join(p.dir, "nested"));
+    result = JSON.parse(await f.cli("prune"));
+    assert.match(result.skipped[0].reasons.join(" "), /symlink/);
+    assert.doesNotMatch(JSON.stringify(result), /private-target-content/);
+    await rm(path.join(p.dir, "nested"));
+    await rename(path.join(f.state, "i"), path.join(f.state, "saved-i"));
+    await symlink(path.join(f.state, "saved-i"), path.join(f.state, "i"));
+    result = JSON.parse(await f.cli("prune"));
+    assert.deepEqual(result.pruned, []);
+    assert.match(result.skipped[0].reasons.join(" "), /Unsafe state directory/);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("prune keeps main while a registered sibling shares its project or common checkout", async () => {
+  const f = await pruneFixture();
+  try {
+    const main = await f.add("main");
+    const projectSibling = await f.add(
+      "same-project",
+      path.join(f.temp, "same-project"),
+    );
+    const commonSibling = await f.add(
+      "same-common",
+      main.root,
+      "other-project",
+    );
+    await rm(main.root, { recursive: true });
+    let result = JSON.parse(await f.cli("prune"));
+    assert.equal(result.kept, 1);
+    assert.deepEqual(
+      result.pruned.map((p: any) => p.id),
+      [commonSibling.id],
+    );
+    assert.ok(
+      result.skipped[0].reasons.some((reason: string) =>
+        reason.includes(projectSibling.id),
+      ),
+    );
+    assert.ok(
+      result.skipped[0].reasons.some((reason: string) =>
+        reason.includes(commonSibling.id),
+      ),
+    );
+    await rm(projectSibling.root, { recursive: true });
+    result = JSON.parse(await f.cli("prune"));
+    assert.deepEqual(
+      result.pruned.map((p: any) => p.id),
+      [projectSibling.id],
+    );
+    assert.equal(result.skipped[0].id, main.id);
+    // Main becomes eligible only on a subsequent invocation with no registered siblings.
+    result = JSON.parse(await f.cli("prune"));
+    assert.deepEqual(
+      result.pruned.map((p: any) => p.id),
+      [main.id],
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("prune tolerates missing instance state and rechecks roots after host probes", async () => {
+  const f = await pruneFixture();
+  try {
+    const p = await f.add("returning");
+    await rm(p.root, { recursive: true });
+    // The info probe recreates the checkout while prune is inspecting resources.
+    const fake = path.join(f.temp, "bin", "docker");
+    const original = await readFile(fake, "utf8");
+    await writeFile(
+      fake,
+      original.replace(
+        "const key =",
+        `fs.mkdirSync(${JSON.stringify(p.root)}, { recursive: true });\nconst key =`,
+      ),
+      { mode: 0o700 },
+    );
+    let result = JSON.parse(await f.cli("prune"));
+    assert.deepEqual(result, { pruned: [], skipped: [], kept: 1 });
+    assert.ok((await f.entries())[p.id]);
+    await writeFile(fake, original, { mode: 0o700 });
+    await rm(p.root, { recursive: true });
+    await rm(p.dir, { recursive: true });
+    result = JSON.parse(await f.cli("prune"));
+    assert.deepEqual(
+      result.pruned.map((p: any) => p.id),
+      [p.id],
+    );
+    assert.deepEqual(await f.entries(), {});
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("prune retains the registration and reports a state deletion failure", async () => {
+  const { chmod } = await import("node:fs/promises");
+  const f = await pruneFixture();
+  let protectedDir = "";
+  try {
+    const p = await f.add("undeletable");
+    await rm(p.root, { recursive: true });
+    protectedDir = path.join(p.dir, "locked");
+    await mkdir(protectedDir);
+    await writeFile(path.join(protectedDir, "metadata.json"), "{}");
+    await chmod(protectedDir, 0o500);
+    const result = JSON.parse(await f.cli("prune"));
+    assert.deepEqual(result.pruned, []);
+    assert.ok(
+      result.skipped[0].reasons.includes(
+        `Cannot remove state directory: ${p.dir}`,
+      ),
+    );
+    assert.ok((await f.entries())[p.id]);
+    await readFile(path.join(protectedDir, "metadata.json"));
+  } finally {
+    if (protectedDir) await chmod(protectedDir, 0o700).catch(() => {});
+    await f.cleanup();
+  }
+});
+
+test("prune preserves unloaded bridge unit files and fails closed on an unreadable unit directory", async () => {
+  const { chmod } = await import("node:fs/promises");
+  const f = await pruneFixture();
+  const dir = path.join(f.temp, "config/systemd/user");
+  try {
+    const p = await f.add("unloaded");
+    await rm(p.root, { recursive: true });
+    await writeFile(path.join(p.dir, "runtime.json"), '{"bridges":[]}');
+    await mkdir(dir, { recursive: true });
+    const files = ["a.socket", "a.service", "b.socket", "b.service"].map(
+      (suffix) => `lizardtail-${p.id}-${suffix}`,
+    );
+    for (const file of files)
+      await writeFile(path.join(dir, file), "fixture unit");
+    const before = await readFile(path.join(f.state, "registry.json"), "utf8");
+    for (const args of [["--dry-run"], []]) {
+      const result = JSON.parse(await f.cli("prune", ...args));
+      assert.deepEqual(result.pruned, []);
+      assert.equal(result.skipped[0].id, p.id);
+      for (const file of files)
+        assert.ok(
+          result.skipped[0].reasons.some((reason: string) =>
+            reason.includes(path.join(dir, file)),
+          ),
+        );
+      assert.equal(
+        await readFile(path.join(p.dir, "runtime.json"), "utf8"),
+        '{"bridges":[]}',
+      );
+      assert.equal(
+        await readFile(path.join(f.state, "registry.json"), "utf8"),
+        before,
+      );
+    }
+    for (const file of files) await rm(path.join(dir, file));
+    await writeFile(path.join(dir, "unrelated.service"), "fixture neighbor");
+    await chmod(dir, 0o000);
+    const blocked = JSON.parse(await f.cli("prune"));
+    assert.deepEqual(blocked.pruned, []);
+    assert.ok(
+      blocked.skipped[0].reasons.some((reason: string) => reason.includes(dir)),
+    );
+    await chmod(dir, 0o700);
+    const cleared = JSON.parse(await f.cli("prune"));
+    assert.deepEqual(
+      cleared.pruned.map((p: any) => p.id),
+      [p.id],
+    );
+    assert.equal(
+      await readFile(path.join(dir, "unrelated.service"), "utf8"),
+      "fixture neighbor",
+    );
+  } finally {
+    await chmod(dir, 0o700).catch(() => {});
+    await f.cleanup();
+  }
+});
+
+test("prune caches a failed Docker info probe per context without blocking a healthy context", async () => {
+  const f = await pruneFixture();
+  try {
+    const a = await f.add("offline-a");
+    const b = await f.add("offline-b");
+    const healthy = await f.add("healthy");
+    const healthyB = await f.add("healthy-b");
+    const entries = await f.entries();
+    entries[healthy.id].host.dockerContext = "second-rootless";
+    entries[healthyB.id].host.dockerContext = "second-rootless";
+    await writeFile(
+      path.join(f.state, "registry.json"),
+      JSON.stringify({ instances: entries }),
+    );
+    await rm(a.root, { recursive: true });
+    await writeFile(
+      path.join(f.temp, "responses"),
+      JSON.stringify({
+        contexts: { rootless: { fail: "info" }, "second-rootless": {} },
+      }),
+    );
+    const result = JSON.parse(await f.cli("prune"));
+    assert.deepEqual(
+      result.pruned.map((p: any) => p.id),
+      [healthy.id, healthyB.id],
+    );
+    assert.deepEqual(
+      result.skipped.map((p: any) => p.id),
+      [a.id, b.id],
+    );
+    assert.deepEqual(result.skipped[0].reasons, result.skipped[1].reasons);
+    assert.match(
+      result.skipped[0].reasons.join(" "),
+      /Cannot inspect rootless Docker.*rootless/,
+    );
+    const probes = (await readFile(path.join(f.temp, "probes"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[]);
+    for (const context of ["rootless", "second-rootless"])
+      assert.equal(
+        probes.filter(
+          (args) =>
+            args[0] === "docker" && args[2] === context && args[3] === "info",
+        ).length,
+        1,
+      );
+    assert.ok(
+      !probes.some(
+        (args) =>
+          args[0] === "docker" && args[2] === "rootless" && args[3] !== "info",
+      ),
+    );
+    assert.deepEqual(Object.keys(await f.entries()), [a.id, b.id]);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("prune skips an inaccessible checkout root without treating EACCES as absence", async () => {
+  const { chmod } = await import("node:fs/promises");
+  const f = await pruneFixture();
+  const parent = path.join(f.temp, "private");
+  try {
+    const p = await f.add("inaccessible", path.join(parent, "checkout"));
+    const before = await readFile(path.join(f.state, "registry.json"), "utf8");
+    await chmod(parent, 0o000);
+    const result = JSON.parse(await f.cli("prune"));
+    assert.deepEqual(result.pruned, []);
+    assert.equal(result.kept, 0);
+    assert.deepEqual(result.skipped, [
+      { id: p.id, reasons: [`Cannot inspect checkout: ${p.root}`] },
+    ]);
+    assert.equal(
+      await readFile(path.join(f.state, "registry.json"), "utf8"),
+      before,
+    );
+    await readFile(path.join(p.dir, "fixture.json"));
+  } finally {
+    await chmod(parent, 0o700).catch(() => {});
+    await f.cleanup();
+  }
+});
+
+test("prune skips registrations missing dir or host as unsafe without aborting the run", async () => {
+  const f = await pruneFixture();
+  try {
+    const p = await f.add("incomplete");
+    const healthy = await f.add("healthy");
+    await rm(p.root, { recursive: true });
+    const original = await f.entries();
+    for (const field of ["dir", "host"]) {
+      const incomplete = { ...p, [field]: undefined };
+      const entries = { ...original, [p.id]: incomplete };
+      const before = JSON.stringify({ instances: entries });
+      await writeFile(path.join(f.state, "registry.json"), before);
+      // A metadata-only healthy neighbor still gets processed in a dry-run.
+      const dry = JSON.parse(await f.cli("prune", "--dry-run"));
+      assert.deepEqual(
+        dry.pruned.map((p: any) => p.id),
+        [healthy.id],
+      );
+      assert.equal(dry.skipped[0].id, p.id);
+      assert.match(dry.skipped[0].reasons.join(" "), /Unsafe/);
+      assert.equal(
+        await readFile(path.join(f.state, "registry.json"), "utf8"),
+        before,
+      );
+      await readFile(path.join(p.dir, "fixture.json"));
+    }
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("prune times out a stalled Docker daemon once and keeps every registration on it", async () => {
+  const f = await pruneFixture();
+  try {
+    const a = await f.add("stalled-a");
+    const b = await f.add("stalled-b");
+    await rm(a.root, { recursive: true });
+    // Completes eventually so a timeout regression still leaves no hung fake process.
+    await writeFile(
+      path.join(f.temp, "responses"),
+      JSON.stringify({ stallMs: 14000 }),
+    );
+    const started = Date.now();
+    const result = JSON.parse(await f.cli("prune"));
+    const elapsed = Date.now() - started;
+    assert.deepEqual(result.pruned, []);
+    assert.deepEqual(
+      result.skipped.map((p: any) => p.id),
+      [a.id, b.id],
+    );
+    assert.deepEqual(result.skipped[0].reasons, result.skipped[1].reasons);
+    assert.match(
+      result.skipped[0].reasons.join(" "),
+      /Docker.*rootless.*timed out/,
+    );
+    assert.ok(elapsed < 13500, `stalled daemon held the lock for ${elapsed}ms`);
+    const probes = (await readFile(path.join(f.temp, "probes"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[]);
+    assert.equal(
+      probes.filter((args) => args[0] === "docker" && args[3] === "info")
+        .length,
+      1,
+    );
+    assert.ok(
+      !probes.some((args) => args[0] === "docker" && args[3] !== "info"),
+    );
+    assert.deepEqual(Object.keys(await f.entries()), [a.id, b.id]);
+    await readFile(path.join(a.dir, "fixture.json"));
+    await readFile(path.join(b.dir, "fixture.json"));
+  } finally {
+    await f.cleanup();
+  }
+});

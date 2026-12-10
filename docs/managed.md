@@ -25,7 +25,48 @@ lizardtail logs
 lizardtail refresh                    # explicit build/collectstatic/restart workflow
 lizardtail down                       # retains data and URL reservations
 lizardtail finish --pr 123            # merged exact head, clean feature and main required
+lizardtail prune --dry-run           # inspect stale registrations across all projects
+lizardtail prune                     # remove eligible registrations and their state
 ```
+
+`prune` considers only registrations whose checkout root no longer exists. It
+prints JSON with `pruned` (IDs, instance labels and roots), `skipped` (IDs and
+blocking-resource reasons), and `kept` (count of registrations whose root still
+exists). In `--dry-run`,
+`pruned` lists what would be removed; registry and instance state remain unchanged.
+It operates across the registry without requiring a manifest in the current
+directory. Unknown options are refused. See `src/managed/cli.ts#managedCommand`
+and `src/managed/prune.ts#prune`.
+
+A stale registration is skipped while any matching systemd user unit is loaded
+or any `lizardtail-<id>*` unit file remains in the systemd user unit directory,
+including disabled, unloaded bridge files. The directory is the same one used by
+bridge cleanup (`src/managed/bridge.ts#unitDir`). It also skips when a container
+(including stopped containers) or volume in its configured rootless
+Docker context has its instance label or `lizardtail-<id>-` name prefix. Failed
+probes or an unreadable unit directory also block pruning. Docker's rootless
+security options are probed once per context per run with a 10-second timeout;
+Docker resource listings also time out after 10 seconds. A failed Docker probe
+blocks all remaining candidates in that context for this run, without retrying
+the daemon (`src/managed/prune.ts#dockerReady`, `src/managed/prune.ts#resources`).
+An inaccessible checkout root or missing state-directory/host metadata is skipped
+as unsafe (`src/managed/prune.ts#prune`, `src/managed/prune.ts#safeDirectory`).
+SQLite files and sidecars, SQL dumps/imports (including
+partial files), backups and symlinks in state are reported by path and preserved;
+file contents are never printed. A stale `main` is retained while another
+registration shares its project name or common checkout, even if that sibling is
+removed in this run. Run again after siblings have been pruned.
+See `src/managed/prune.ts#resources`, `src/managed/prune.ts#dataFiles` and
+`src/managed/prune.ts#prune`.
+
+Removal is **one-way**: under the registry lock, `prune` removes the registration
+and then its own state directory, releasing registry port reservations. It refuses
+paths outside `stateHome()/i/<id>`, aliases to another instance and symlinked state
+directories. It never stops units, deletes Docker resources, edits Tailscale Serve
+or accesses the shared main database. Existing checkouts are kept. See
+`src/managed/prune.ts#safeDirectory`, `src/managed/prune.ts#prune` and
+`src/managed/cli.ts#managedCommand`. Review `--dry-run` before deleting state;
+retained resources need their normal lifecycle cleanup first.
 
 Projects can opt into host-authenticated Phase secrets with
 `"secrets": {"provider": "phase", "app": "Example web", "env": "Development"}`
@@ -64,7 +105,8 @@ runs `database.migrate` and `database.seed` as the superuser, gives `app` the
 previous database's ACL, re-enables shared readers and restarts main if it was
 running. Every step is journaled durably in `reset.json`. While it exists,
 features neither connect nor fork; main's `up`, `exec`, `refresh`,
-`db migrate`, `db import` and `finish` refuse; and nothing is pruned. Rerunning
+`db migrate`, `db import` and `finish` refuse; backup and previous-database
+retention pauses (`src/managed/resources.ts#applyRetention`). Rerunning
 `db reset` resumes; a failed migrate or seed is retried on a fresh database,
 and the failed one is kept as `app_failed_<ts>_<n>` (a migration may have
 granted access and a client written to it; retention treats it like a
