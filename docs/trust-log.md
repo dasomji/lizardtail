@@ -17,3 +17,12 @@
 - Scope: this PR's merge.
 - Rule: none.
 - Link: https://github.com/dasomji/lizardtail/pull/9
+
+## 2026-12-14 · Merge #10 (weekly dependency update) under R1
+
+- Case: weekly dependency PR #10 changes only devDependency ranges in `package.json` and the matching `package-lock.json` entries: @types/node ^22.20.8, prettier ^3.10.3, tsx ^4.23.16, typescript ^5.9.3 (all patch/minor; no migration or configuration change). The AWS SDK bump (@aws-sdk/client-s3 and s3-request-presigner 3.1127 → 3.1189) was held back: its @smithy/node-http-handler 4.14 keeps the socket idle timeout armed while response bodies stream, no test here covers the storage clone path (`resources.ts` startStorage), and the same bump fails a real S3 write test with ECONNRESET in AI-Capella#13. Cross-family consequence check (Claude Opus): agree. Affects only Daniel; nothing deploys on merge (publish runs on `v*` tags; installs update on a pull and rebuild).
+- Proposal: audit run 2026-12-14; merge once CI is green on the exact head carrying this entry.
+- Decision: rule R1 (dependency PRs, level 3) in the installed register, kitchen release 9d0f05a2ae.
+- Scope: this PR only; squash merge after green CI on the head; an exact revert is covered on failure.
+- Rule: R1.
+- Link: https://github.com/dasomji/lizardtail/pull/10
