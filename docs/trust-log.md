@@ -19,6 +19,7 @@
 - Link: https://github.com/dasomji/lizardtail/pull/9
 
 ## 2026-12-14 · Merge #10 (weekly dependency update) under R1
+
 - Case: weekly dependency PR #10 changes only version ranges in `package.json` and the matching `package-lock.json` entries: devDependencies @types/node ^22.20.8, prettier ^3.10.3, tsx ^4.23.16, typescript ^5.9.3; dependencies @aws-sdk/client-s3 and @aws-sdk/s3-request-presigner 3.1127 → 3.1189 (all patch/minor; no migration or configuration change). Cross-family consequence check (Claude Opus): agree. Affects only Daniel; nothing deploys on merge (publish runs on `v*` tags; installs update on a pull and rebuild). Watch: the AWS SDK's socket idle timeout now stays armed through response bodies, which no test covers on the storage clone path (`resources.ts` startStorage); it would fail loudly with TimeoutError at the next storage-backed preview.
 - Proposal: audit run 2026-12-14; merge once CI is green on the exact head carrying this entry.
 - Decision: rule R1 (dependency PRs, level 3) in the installed register, kitchen release 9d0f05a2ae.
